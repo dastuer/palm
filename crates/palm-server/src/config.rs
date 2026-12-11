@@ -1,128 +1,85 @@
-//! 配置读写（palm.toml，TOML 人类可读，§3）。
+//! Configuration persistence (`palm.toml`, 0600 permissions).
 //!
-//! 手机端 `cfg` 消息会更新 sens/natural/scroll_speed/三指映射并持久化到本文件。
-//! 文件权限 600（§7 安全设计）。
+//! Stores server identity, host-side preferences, and paired devices (credential hashes only).
 
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use palm_protocol::HostPrefs;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ServerCfg {
-    #[serde(default = "default_port")]
-    pub port: u16,
-    #[serde(default = "default_name")]
+    pub id: String,
     pub name: String,
+    pub port: u16,
+    pub clipboard_enabled: bool,
 }
 
 impl Default for ServerCfg {
     fn default() -> Self {
         Self {
-            port: default_port(),
-            name: default_name(),
-        }
-    }
-}
-
-fn default_port() -> u16 {
-    8787
-}
-fn default_name() -> String {
-    "Palm".into()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct InputCfg {
-    /// 指针灵敏度（客户端应用；cfg 消息同步）
-    pub sens: f32,
-    /// 自然滚动（mac 触控板方向）
-    pub natural: bool,
-    /// 滚动速度系数
-    pub scroll_speed: f32,
-}
-
-impl Default for InputCfg {
-    fn default() -> Self {
-        Self {
-            sens: 1.0,
-            natural: true,
-            scroll_speed: 1.0,
+            id: random_hex(8),
+            name: detect_computer_name(),
+            port: 8787,
+            clipboard_enabled: true,
         }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PairingCfg {
-    /// 4 位 PIN；空 = 关闭二次确认（§13 开放问题 2 的默认结论）
-    pub pin: String,
-    /// 免配对码直连：知道 ip:port 即可连接并自动配对（配了 PIN 仍需 PIN 二次确认）。
-    /// 关闭后只能通过一次性 token（二维码）配对。
-    pub open: bool,
-}
-
-impl Default for PairingCfg {
-    fn default() -> Self {
-        Self {
-            pin: String::new(),
-            open: true,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
-pub struct GestureCfg {
-    pub g3_up: String,
-    pub g3_down: String,
-    pub g3_left: String,
-    pub g3_right: String,
-}
-
-impl Default for GestureCfg {
-    fn default() -> Self {
-        Self {
-            g3_up: "mission_control".into(),
-            g3_down: "app_expose".into(),
-            g3_left: "space_left".into(),
-            g3_right: "space_right".into(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Device {
+pub struct PairedDevice {
+    pub device_id: String,
     pub name: String,
-    pub cred: String,
-    pub added: String,
-    /// 客户端自报的稳定设备标识：同一物理设备无论配对多少次只保留一条记录
-    /// （重复配对时更新本记录并轮换 cred，不新增）。旧配置文件无此字段 → None。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<String>,
+    #[serde(default)]
+    pub platform: String,
+    /// SHA-256 hex digest of the issued device credential (plaintext is never stored on disk).
+    pub cred_hash: String,
+    pub added_at: u64,
+    pub last_seen_at: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct Config {
     pub server: ServerCfg,
-    pub input: InputCfg,
-    pub pairing: PairingCfg,
-    pub gesture: GestureCfg,
-    pub device: Vec<Device>,
+    pub prefs: HostPrefs,
+    pub devices: Vec<PairedDevice>,
 }
 
 impl Config {
     pub fn load_or_create(path: &Path) -> anyhow::Result<Self> {
         if path.exists() {
             let raw = std::fs::read_to_string(path)?;
-            let cfg: Config = toml::from_str(&raw)?;
-            Ok(cfg)
-        } else {
-            let cfg = Config::default();
-            cfg.save(path)?;
-            Ok(cfg)
+            match toml::from_str::<Config>(&raw) {
+                Ok(mut cfg) => {
+                    let mut dirty = false;
+                    if cfg.server.id.is_empty() {
+                        cfg.server.id = random_hex(8);
+                        dirty = true;
+                    }
+                    if cfg.server.name.trim().is_empty() {
+                        cfg.server.name = detect_computer_name();
+                        dirty = true;
+                    }
+                    if dirty {
+                        let _ = cfg.save(path);
+                    }
+                    return Ok(cfg);
+                }
+                Err(e) => {
+                    // Clean migration from incompatible v1 palm.toml: back up old file and create fresh v2 config.
+                    tracing::warn!("existing config incompatible with v2 ({e}); backing up and recreating");
+                    let backup = path.with_extension("toml.v1.bak");
+                    let _ = std::fs::rename(path, backup);
+                }
+            }
         }
+        let cfg = Config::default();
+        cfg.save(path)?;
+        Ok(cfg)
     }
 
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
@@ -130,44 +87,84 @@ impl Config {
             std::fs::create_dir_all(dir)?;
         }
         let raw = toml::to_string_pretty(self)?;
-        std::fs::write(path, raw)?;
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, raw)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
         }
+        std::fs::rename(&tmp, path)?;
         Ok(())
     }
 }
 
-/// 默认配置路径：unix ~/.config/palm/palm.toml，windows %APPDATA%\palm\palm.toml。
-pub fn default_config_path() -> PathBuf {
-    #[cfg(windows)]
-    {
-        if let Some(appdata) = std::env::var_os("APPDATA") {
-            return PathBuf::from(appdata).join("palm").join("palm.toml");
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(".config").join("palm").join("palm.toml");
-        }
-    }
-    PathBuf::from("palm.toml")
+pub fn random_hex(n_bytes: usize) -> String {
+    let mut buf = vec![0u8; n_bytes];
+    rand::rng().fill_bytes(&mut buf);
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+pub fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
-    #[test]
-    fn roundtrip() {
-        let cfg = Config::default();
-        let s = toml::to_string_pretty(&cfg).unwrap();
-        let back: Config = toml::from_str(&s).unwrap();
-        assert_eq!(back.server.port, 8787);
-        assert!(back.input.natural);
-        assert_eq!(back.gesture.g3_up, "mission_control");
+pub fn default_config_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("Palm")
+            .join("config.toml");
     }
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("palm")
+            .join("config.toml");
+    }
+    PathBuf::from("palm-config.toml")
+}
+
+pub fn default_socket_path() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        return PathBuf::from(home)
+            .join("Library")
+            .join("Application Support")
+            .join("Palm")
+            .join("palm.sock");
+    }
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        return PathBuf::from(runtime).join("palm.sock");
+    }
+    std::env::temp_dir().join("palm.sock")
+}
+
+fn detect_computer_name() -> String {
+    #[cfg(target_os = "macos")]
+    if let Ok(out) = Command::new("scutil").args(["--get", "ComputerName"]).output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    if let Ok(out) = Command::new("hostname").output() {
+        if out.status.success() {
+            let s = String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_end_matches(".local")
+                .to_string();
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    "My Mac".into()
 }

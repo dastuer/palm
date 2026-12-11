@@ -32,14 +32,16 @@ final class GestureEngine: NSObject {
     private var scrollTouches: [UITouch] = []
     private var twoCenter: CGPoint = .zero
     private var twoDist: CGFloat = 0
+    private var twoDistStart: CGFloat = 0     // 双指起始间距（捏合判定基准）
     private var twoStartT: TimeInterval = 0
     private var twoMoved: CGFloat = 0
     private var pinchMode = false
+    private var scrollArmed = false           // 起步死区已越过
+    private var scrollArmedDist: CGFloat = 0
     private var samples: [(t: TimeInterval, x: CGFloat, y: CGFloat)] = []
 
     private var threeAnchor: CGPoint = .zero
     private var threeFired = false
-    private var lastTapEnd: TimeInterval = 0
 
     private var displayLink: CADisplayLink?
     private var lastRafT: TimeInterval = 0
@@ -49,9 +51,8 @@ final class GestureEngine: NSObject {
 
     private static let tapMs: TimeInterval = 0.2
     private static let deadZone: CGFloat = 8
-    private static let pinchEnter: CGFloat = 10
+    private static let pinchRatio: CGFloat = 0.25 // 双指间距相对变化超过 25% 才算捏合
     private static let threeThresh: CGFloat = 30
-    private static let dblTapMs: TimeInterval = 0.3
     private static let inertiaLambda = 0.92
     private static let inertiaStopPx: CGFloat = 2
     private static let vMax: CGFloat = 2.0 // px/ms
@@ -85,27 +86,36 @@ final class GestureEngine: NSObject {
     }
 
     func touchesMoved(_ touches: Set<UITouch>) {
+        // 先把这一批触点的位置全部更新，再统一算一次位移：
+        // 逐指"更新—计算"会拿另一指的上一个时刻位置算中心，
+        // 中心在两步之间来回跳（一上一下时尤其明显），并把位移重复累加。
+        var deltas: [(touch: UITouch, old: CGPoint, new: CGPoint)] = []
         for t in touches {
-            applyMove(t, t.location(in: t.view))
+            guard let old = pts[t] else { continue }
+            let p = t.location(in: t.view)
+            deltas.append((touch: t, old: old, new: p))
+            pts[t] = p
         }
+        applyMoves(deltas)
         ensureRaf()
     }
 
     func touchesEnded(_ touches: Set<UITouch>, cancelled: Bool) {
         let now = CACurrentMediaTime()
+        // 先取抬手位置再移除：tap 距离判定要用它（移除后查不到 = 永远不成 tap）
+        var released: [UITouch: CGPoint] = [:]
         for t in touches {
+            released[t] = t.location(in: t.view)
             pts.removeValue(forKey: t)
         }
         switch state {
         case .pending:
             cancelLongPress()
             let dt = now - downT
-            let main = mainTouch.flatMap { pts[$0] }
-            let moved = main.map { hypot($0.x - mainAnchor.x, $0.y - mainAnchor.y) } ?? .greatestFiniteMagnitude
+            let end = mainTouch.flatMap { released[$0] ?? pts[$0] }
+            let moved = end.map { hypot($0.x - mainAnchor.x, $0.y - mainAnchor.y) } ?? .greatestFiniteMagnitude
             if !cancelled && opts.tapEnabled && dt < Self.tapMs && moved <= Self.deadZone {
-                let count = (now - lastTapEnd) < Self.dblTapMs ? 2 : 1
-                send(Protocol.tapFrame(Protocol.btnLeft, count: count))
-                lastTapEnd = now
+                handleTap()
             }
             if pts.count == 1, let (t, p) = pts.first {
                 state = .pending
@@ -177,15 +187,23 @@ final class GestureEngine: NSObject {
         longTimer = nil
     }
 
+    /// 触控区轻点 = 鼠标左键，抬手立即发送
+    private func handleTap() {
+        send(Protocol.tapFrame(Protocol.btnLeft, count: 1))
+    }
+
     private func enterScroll() {
         state = .scroll
         acc = .zero; sacc = .zero; pacc = 0
         pinchMode = false
+        scrollArmed = false
+        scrollArmedDist = 0
         scrollTouches = Array(pts.keys.prefix(2))
         let a = pts[scrollTouches[0]] ?? .zero
         let b = pts[scrollTouches[1]] ?? .zero
         twoCenter = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
         twoDist = hypot(a.x - b.x, a.y - b.y)
+        twoDistStart = twoDist
         twoStartT = CACurrentMediaTime()
         twoMoved = 0
         samples = [(twoStartT, twoCenter.x, twoCenter.y)]
@@ -197,39 +215,26 @@ final class GestureEngine: NSObject {
         threeFired = false
     }
 
-    private func applyMove(_ t: UITouch, _ p: CGPoint) {
-        guard let old = pts[t] else { return }
-        let dx = p.x - old.x, dy = p.y - old.y
-        pts[t] = p
-
+    /// 处理一批触点位移（位置已全部更新完毕）
+    private func applyMoves(_ deltas: [(touch: UITouch, old: CGPoint, new: CGPoint)]) {
         switch state {
         case .pending:
-            acc.x += dx; acc.y += dy
-            if hypot(p.x - mainAnchor.x, p.y - mainAnchor.y) > Self.deadZone {
+            for d in deltas {
+                acc.x += d.new.x - d.old.x
+                acc.y += d.new.y - d.old.y
+            }
+            if let m = mainTouch, let p = pts[m],
+               hypot(p.x - mainAnchor.x, p.y - mainAnchor.y) > Self.deadZone {
                 cancelLongPress()
                 state = .move
             }
         case .move, .drag:
-            acc.x += dx; acc.y += dy
-        case .scroll:
-            guard scrollTouches.contains(t) else { return }
-            guard let other = scrollTouches.first(where: { $0 !== t }),
-                  let op = pts[other] else { return }
-            let a = p, b = op
-            let nc = CGPoint(x: (a.x + b.x) / 2, y: (a.y + b.y) / 2)
-            let nd = hypot(a.x - b.x, a.y - b.y)
-            twoMoved += hypot(nc.x - twoCenter.x, nc.y - twoCenter.y)
-            if !pinchMode && abs(nd - twoDist) > Self.pinchEnter { pinchMode = true }
-            if pinchMode {
-                pacc += Double(nd - twoDist)
-            } else {
-                sacc.x += nc.x - twoCenter.x
-                sacc.y += nc.y - twoCenter.y
+            for d in deltas {
+                acc.x += d.new.x - d.old.x
+                acc.y += d.new.y - d.old.y
             }
-            twoCenter = nc; twoDist = nd
-            let now = CACurrentMediaTime()
-            samples.append((now, nc.x, nc.y))
-            while samples.count > 2 && now - samples[0].t > 0.1 { samples.removeFirst() }
+        case .scroll:
+            updateScroll()
         case .three:
             guard !threeFired else { return }
             let c = center(Array(pts.values))
@@ -247,6 +252,49 @@ final class GestureEngine: NSObject {
         default:
             break
         }
+    }
+
+    /// 双指滚动/捏合判定（每帧按整批触点算一次，不再逐指）。
+    ///
+    /// 捏合判据用"相对初始间距的累计变化量"，而不是相邻帧差：
+    /// 一上一下竖直分开时初始间距很大，平行滑动时手指间角度微小差异会让帧间
+    /// 间距抖动几十像素，用帧间差 + 10pt 阈值会被轻易点亮，滚动随即被吞掉。
+    /// 累计量对往复抖动会相互抵消，只有真正捏开/捏合才稳定越过阈值。
+    private func updateScroll() {
+        guard scrollTouches.count >= 2,
+              let a0 = pts[scrollTouches[0]],
+              let b0 = pts[scrollTouches[1]] else { return }
+        let nc = CGPoint(x: (a0.x + b0.x) / 2, y: (a0.y + b0.y) / 2)
+        let nd = hypot(a0.x - b0.x, a0.y - b0.y)
+
+        // 捏合判定用"相对起始间距的比例"，不用绝对点值：
+        // 两指一上一下竖直分开时起始间距很大，平行滑动时手指间角度微小差异造成的
+        // 间距变化也会达到几十 pt —— 绝对阈值会被轻易越过，pinchMode 一旦点亮
+        // 滚动就彻底失效。按比例看 2% 属于纯抖动，真正的捏合缩放通常有 30% 以上。
+        let ratio = twoDistStart > 1 ? abs(nd - twoDistStart) / twoDistStart : 0
+        if !pinchMode && ratio > Self.pinchRatio && abs(nd - twoDistStart) > Self.deadZone {
+            pinchMode = true
+        }
+
+        let mcx = nc.x - twoCenter.x
+        let mcy = nc.y - twoCenter.y
+        twoMoved += hypot(mcx, mcy)
+
+        if pinchMode {
+            pacc += Double(nd - twoDist)
+        } else if !scrollArmed {
+            // 滚动起步死区：吃掉手指刚落下时的轻微晃动
+            scrollArmedDist += hypot(mcx, mcy)
+            if scrollArmedDist > Self.deadZone { scrollArmed = true }
+        } else {
+            sacc.x += mcx
+            sacc.y += mcy
+        }
+        twoCenter = nc; twoDist = nd
+
+        let now = CACurrentMediaTime()
+        samples.append((now, nc.x, nc.y))
+        while samples.count > 2 && now - samples[0].t > 0.1 { samples.removeFirst() }
     }
 
     // ---- CADisplayLink 合帧（每帧每类最多 1 帧）----
@@ -273,10 +321,20 @@ final class GestureEngine: NSObject {
             }
         case .scroll:
             if pinchMode {
-                if pacc != 0 { send(Protocol.pinchFrame(dscale: Int(pacc), dx: 0, dy: 0)); pacc = 0 }
-            } else if sacc != .zero {
-                send(Protocol.scrollFrame(dx: Int(sacc.x * opts.scrollSpeed), dy: Int(sacc.y * opts.scrollSpeed)))
-                sacc = .zero
+                // 不足 1px 的累计量留到下一帧，避免慢速捏合被截成 0 丢掉
+                let di = Int(pacc)
+                if di != 0 { send(Protocol.pinchFrame(dscale: di, dx: 0, dy: 0)); pacc -= Double(di) }
+            } else {
+                // 慢速滚动时每帧不足 1px：取整后把小数留在累计量里，避免位移被丢光
+                let wx = sacc.x * opts.scrollSpeed
+                let wy = sacc.y * opts.scrollSpeed
+                let ix = Int(wx)
+                let iy = Int(wy)
+                if ix != 0 || iy != 0 {
+                    send(Protocol.scrollFrame(dx: ix, dy: iy))
+                    sacc.x = (wx - CGFloat(ix)) / opts.scrollSpeed
+                    sacc.y = (wy - CGFloat(iy)) / opts.scrollSpeed
+                }
             }
         default:
             break

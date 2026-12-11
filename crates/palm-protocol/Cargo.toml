@@ -1,0 +1,11 @@
+[package]
+name = "palm-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Palm v2 wire protocol (binary Q4 pointer frames + typed JSON control frames)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"

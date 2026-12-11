@@ -148,7 +148,8 @@ export class Settings {
     unpair?.addEventListener("click", () => {
       localStorage.removeItem("palm.cred");
       localStorage.removeItem("palm.token");
-      this.onChange({ ...this.cfg }); // 触发 UI 提示
+      // 标记"用户主动解除"：下次打开保持静默，不自动连也不弹配对卡
+      localStorage.setItem("palm.unpaired", "1");
       location.hash = "";
       location.reload();
     });

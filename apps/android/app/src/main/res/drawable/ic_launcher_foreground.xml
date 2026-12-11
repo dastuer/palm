@@ -1,0 +1,29 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Subtle matte trackpad frame -->
+    <path
+        android:fillColor="#1B2130"
+        android:pathData="M28,24 H80 A8,8 0 0,1 88,32 V76 A8,8 0 0,1 80,84 H28 A8,8 0 0,1 20,76 V32 A8,8 0 0,1 28,24 Z"
+        android:strokeColor="#2E374B"
+        android:strokeWidth="1.5" />
+    <!-- Bottom trackpad subtle split line -->
+    <path
+        android:pathData="M24,69 H84"
+        android:strokeColor="#2E374B"
+        android:strokeWidth="1.2" />
+    <!-- Outer touch ripple -->
+    <path
+        android:fillColor="#263B82F6"
+        android:pathData="M56,47 m-16,0 a16,16 0 1,0 32,0 a16,16 0 1,0 -32,0" />
+    <!-- Inner touch ripple -->
+    <path
+        android:fillColor="#553B82F6"
+        android:pathData="M56,47 m-10,0 a10,10 0 1,0 20,0 a10,10 0 1,0 -20,0" />
+    <!-- Fingertip core dot -->
+    <path
+        android:fillColor="#60A5FA"
+        android:pathData="M56,47 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0" />
+</vector>

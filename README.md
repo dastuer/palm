@@ -1,159 +1,99 @@
-# Palm 🐾
+# Palm v2
 
-> **P**hone-**A**s-**L**aptop-**M**ouse —— 把手机变成电脑的触控板。
-> 手机浏览器扫码即用，电脑端单二进制，macOS 优先。
+> **P**hone-**A**s-**L**aptop-**M**ouse —— 把手机变成接近 Magic Trackpad 手感的无线触控板与桌面快捷遥控器。
 
-## 它能做什么
+Palm v2 从底层协议、安全模型、输入注入引擎到桌面/移动端交互全面重写，当前优先完成 **macOS + Android** 生产级闭环（iOS 与 Web PWA v2 随后按同一协议与设计体系同步）。
 
-- 🖱️ **触控板**：单指移动/点按、双指滚动（带惯性）/右键、捏合缩放、长按拖拽、三指切换桌面/调度中心
-- ⌨️ **键盘**：手机输入法整句上屏（原生支持中文 IME）、修饰键粘滞、组合键、媒体键
-- 🔒 **安全**：二维码一次性 token 配对、可选 PIN、单控制会话、限流，零云端依赖
-- ⚡ **低延迟**：二进制协议 + rAF 合帧 + 像素级滚动，局域网 RTT 级延迟
+## 核心特性
 
-## 快速开始（macOS）
+### 触控板手感（对齐 MacBook）
+- **Q4 亚像素定点协议（1/16 px 精度）+ 认证 UDP 零队头阻塞快通道**：局域网指针移动自动走认证 UDP 累积坐标通道（Wi-Fi 偶发丢包自动无损恢复、彻底告别 TCP HoL 微卡顿，UDP 不通时自动无感回落 WS），配合服务端 `MovePacer` 丝滑跟手
+- **完整多点手势**：
+  - 单指轻点左键、原生双击/三击（服务端维护 `clickState`）
+  - **轻点两下按住拖拽（Tap-and-Drag）** + 可选长按拖拽 + 可选紧凑底部左右键条（多指同时按住拖拽）
+  - 双指平滑滚动（携带原生 `CGScrollPhase` / `CGMomentumScrollPhase`、主轴防抖、**触屏瞬间刹停惯性**）、双指轻点右键、双指捏合缩放
+  - 三指上下左右手势（调度中心 / App Exposé / 切换桌面 / 截屏 / 锁屏可配）
+- **修饰键与鼠标联动**：点亮 `⌘ ⌥ ⌃ ⇧` 后直接触控点击/滚动，支持 `⌘+点击`、`⇧+点击`、`⌥+拖拽`
+- **沉浸体验**：85%+ 哑光触控画布、深浅双色主题、分层震动触觉、连接常亮防息屏、支持横屏宽幅模式
 
-```bash
-# 运行（首次会引导授予"辅助功能"权限——注入光标/键盘必需）
-cargo run --release -p palm-server
-# 或直接用构建产物
-./target/release/palm
-```
+### 输入法与桌面遥控
+- **拥抱手机原生输入法**：完整支持中文拼音/双拼/语音听写/滑行输入；系统键盘上方贴合专业辅助栏（`Esc / Tab / ⌘⌥⌃⇧ / 方向键 / 退格连发`）+ 可见输入条（支持 **直出** 与 **草稿整发** 双模式，告别盲打）
+- **快捷遥控与实时媒体同步**：常用快捷键 2×4 大卡片、原生 macOS 媒体与亮度控制（真正触发系统音量/亮度/播放控制）、**实时同步电脑播放/暂停态、系统音量/静音与当前曲目**（CoreAudio HAL + MusicFreeDesktop 桥接）、F1–F12、**手机 ↔ 电脑双向剪贴板同步**
 
-终端会打印二维码，手机相机扫码 → 浏览器打开即用（也可手动访问 `http://<电脑IP>:8787/#/t=<token>`）。
+### 零配置发现与默认安全
+- **局域网自动发现（mDNS `_palm._tcp`）**：打开手机 App 即见附近 Mac，IP 变化自动跟随；点击电脑后在 Mac 菜单栏弹出 **AirDrop 风格 6 位码审批卡片**，点「允许」即配对
+- **扫码配对**：支持 `palm://pair?...` 一次性 Token 二维码
+- **安全边界隔离**：移除默认开放裸连；凭证落盘仅存 SHA-256 哈希；所有管理接口（换码、审批、吊销、改配置）仅绑定本机 `0600` Unix Domain Socket，局域网端口零管理面暴露；吊销设备立即断流并释放全部按键；同一设备闪断重连自动无缝接管（不再自锁 `busy`）
 
-常用参数：
+### 原生 macOS 菜单栏伴侣
+- 纯原生 SwiftUI `MenuBarExtra` 毛玻璃下拉卡片（告别全屏黑框网页）、自适应单色菜单栏图标、实时 SSE 状态刷新、一键权限引导、开机自启
 
-| 参数 | 说明 |
-| --- | --- |
-| `-p, --port N` | HTTP/WS 端口（默认 8787） |
-| `--no-mdns` | 关闭 mDNS 广播 |
-| `--web-dir DIR` | 开发模式：从磁盘目录提供前端 |
-| `--config PATH` | 配置文件路径（默认 `~/.config/palm/palm.toml`） |
-
-> 注入需要 **辅助功能** 权限：系统设置 → 隐私与安全性 → 辅助功能 → 勾选运行 palm 的终端 App。授权后无需重启，palm 会自动恢复注入。
-
-## 手机端
-
-- 首次：扫二维码自动配对（token 一次性）；配对成功后签发长期凭证存入手机 localStorage，之后直连免配对
-- **触控**：单指点按/轻扫 · 双指滚动（抬手惯性）· 双指点按=右键 · 双指捏合=缩放 · 长按拖拽 · 三指上下左右=调度中心/APP 窗口/切换桌面
-- **键盘**：底栏 ⌘⌥⌃⇧ 粘滞点亮后按任意键 = 组合键；⌨️ 唤起输入法整句上屏（支持中文 IME）；媒体键/F1-F12/方向键齐全
-- **设置**：灵敏度、滚动速度、自然滚动、长按阈值、精确模式（关加速）、三指动作映射、深色模式
-- 建议"添加到主屏幕"（PWA），防切后台断连 + 防息屏（Wake Lock）
-
-## 构建
-
-```bash
-# 前端（产物内嵌进二进制）
-cd web && npm install && npm run build && cd ..
-# 服务端
-cargo build --release          # 产物: target/release/palm
-# 测试
-cargo test                     # Rust 单元测试
-node web/scripts/ws-test.mjs [port]   # WS 协议集成测试（需先启动服务端）
-```
-
-### macOS .app
-
-```bash
-./scripts/make-app.sh          # 产物 dist/Palm.app（Dock 常驻 + 菜单栏托盘）
-```
-
-安装后 `open /Applications/Palm.app`：
-
-- **Dock 常驻爪印图标**，关闭窗口只是隐藏，点 Dock 图标或菜单栏图标再次打开；
-- **主窗口「连接与配置」**（WKWebView 内嵌，首次启动自动弹出）：
-  - 运行状态（版本 / 输入注入权限徽章 / mDNS）
-  - 连接配对（二维码 + 链接复制 + 换新码）
-  - 已配对设备列表与一键吊销
-  - 配置（设备名 / 端口 / 配对 PIN），实时保存到 palm.toml
-- **菜单栏托盘**：实时状态徽标（○ 等待接入 / ● 已连接 / ⚠ 权限缺失）+ 快捷入口 + 退出；
-- 重复双击幂等：已有实例在跑时直接退出。
-
-> 配对/连接功能全部在应用内完成；`http://127.0.0.1:8787/admin` 网页控制台仅作调试备用，App 不会主动打开浏览器。
->
-> 打包脚本优先使用钥匙串中的 **"Palm Dev"** 自签名证书（`security find-identity -p codesigning` 可见）：
-> 稳定签名让辅助功能授权在重装/更新后依然有效。首次授权后如系统提示，在
-> 系统设置 → 隐私与安全性 → 辅助功能 中重新开关一次 Palm 即可。
-
-### Windows / Linux 交叉检查与构建
-
-```bash
-# 编译验证（本机即可）
-rustup target add x86_64-pc-windows-msvc x86_64-unknown-linux-gnu
-cargo check --target x86_64-pc-windows-msvc      # SendInput 后端
-cargo check --target x86_64-unknown-linux-gnu    # X11 XTest + uinput 后端
-# 实际构建需在对应平台执行（Windows 装 MSVC Build Tools；Linux 需 pkg-config/libx11-dev 仅运行时链接）
-```
-
-平台说明：
-
-| 平台 | 后端 | 备注 |
-| --- | --- | --- |
-| macOS | CGEvent | 需辅助功能权限，像素滚动/中文注入已实测 |
-| Windows | SendInput | 自管虚拟光标 + ABSOLUTE\|VIRTUALDESK 防二次加速；高权限窗口（UAC）需管理员运行 |
-| Linux X11 | XTEST（x11rb 纯 Rust） | 滚动为按钮事件量化（40px/格）；Unicode 文本依赖布局 keysym |
-| Linux Wayland | /dev/uinput | 实验性；需 input 组权限，文本注入暂不支持 |
-
-## 移动客户端（原生 App，协议与 PWA 完全一致）
-
-| 客户端 | 目录 | 构建 |
-| --- | --- | --- |
-| Android（Kotlin） | [clients/android](clients/android) | Android Studio 打开或 `gradle assembleDebug`，详见 [README](clients/android/README.md) |
-| iOS（Swift/UIKit） | [clients/ios](clients/ios) | `xcodegen && open Palm.xcodeproj`，详见 [README](clients/ios/README.md) |
-| Web PWA（默认，零安装） | [web](web) | 扫码即用 |
-
-三端共享同一套协议层与手势状态机（逐字节/逐状态对齐）：二进制指针帧 §4.3、配对流程 §4.4/§9.1、手势状态机 §5.2。
+---
 
 ## 项目结构
 
-```
+```text
 palm/
-├── crates/palm-server/        # 电脑端（Rust 单二进制）
-│   └── src/
-│       ├── main.rs            # CLI + 二维码 + TCP_NODELAY accept 循环
-│       ├── http.rs            # axum：内嵌静态页 + /ws + /api/*
-│       ├── ws.rs              # 会话状态机/心跳/单会话互斥/限流
-│       ├── proto.rs           # JSON 控制帧 + 二进制指针帧
-│       ├── security.rs        # 一次性 token/PIN/设备表/限流参数
-│       ├── config.rs          # palm.toml 读写（权限 600）
-│       ├── discovery.rs       # mDNS _palm._tcp
-│       └── input/             # InputBackend trait + 平台后端
-│           ├── macos.rs       # CGEvent（绝对移动/像素滚动/Unicode 注入/媒体键）
-│           ├── windows.rs     # SendInput（ABSOLUTE|VIRTUALDESK/KEYEVENTF_UNICODE）
-│           ├── linux.rs       # X11 XTEST + uinput 双后端，运行时选择
-│           └── stub.rs        # 兜底占位
-├── web/                       # 手机端（Vite+TS PWA，零框架）
-│   └── src/                   # gesture/ws/keyboard/settings/proto
-├── clients/
-│   ├── android/               # 原生 Android 客户端（Kotlin）
-│   └── ios/                   # 原生 iOS 客户端（Swift + XcodeGen）
-└── scripts/make-app.sh        # macOS .app 打包
+├── crates/
+│   ├── palm-protocol/     # 协议 v2：Q4 二进制帧 + 强类型控制消息 + 黄金向量测试
+│   ├── palm-input/        # 平台输入抽象 + macOS 生产级后端（CGEvent / NSEvent 媒体键 / 动态多屏 / 剪贴板）
+│   └── palm-server/       # 核心守护进程：WS v2 / 安全配对 / UDS 0600 管理面 / 真实网卡枚举 / mDNS
+├── apps/
+│   ├── macos/             # 原生 SwiftUI macOS 菜单栏伴侣 App
+│   └── android/           # 原生 Jetpack Compose Android 客户端
+├── spec/
+│   ├── protocol-v2.md     # 协议 v2 规范
+│   └── gesture-vectors.json # 跨端手势与编码黄金测试集
+└── scripts/
+    └── build-macos.sh     # 一键构建 Rust + SwiftUI + 签名 dist/Palm.app
 ```
 
-## 文档
+---
 
-- [设计文档](docs/DESIGN.md) —— 架构、协议、手势状态机、平台注入细节、里程碑
-- [社区调研](docs/RESEARCH.md) —— Remote Mouse / AirMouse / Weylus / KDE Connect / 蓝牙 HID 等方案对比
+## 快速构建与运行
 
-## 状态
+### 1. macOS 桌面端
 
-🚧 **开发中**。
+```bash
+# 运行 Rust 全量单元测试与 WS v2 端到端集成测试
+cargo test --workspace
 
-| 里程碑 | 状态 | 说明 |
-| --- | --- | --- |
-| M0 骨架 | ✅ 完成 | Rust+axum、内嵌前端、WS 打通、macOS CGEvent 移动（实测光标注入生效） |
-| M1 手势 | ✅ 完成 | 完整状态机、惯性滚动、右键/拖拽/捏合/三指、灵敏度/自然滚动（方向已实测校准） |
-| M2 键盘 | ✅ 完成 | 修饰键粘滞、组合键、IME 整句注入、媒体键（本机实测） |
-| M3 安全与稳定 | ✅ 完成 | token/PIN 配对、单会话互斥、限流断开、mDNS、断线重连、RTT HUD（集成测试 13/13） |
-| M4 跨平台与分发 | ✅ 完成 | Windows SendInput / Linux XTEST+uinput 后端（交叉编译验证）；macOS .app（LSUIElement+icns）含**菜单栏 UI**（tray-icon+NSApp，状态实时刷新）与本机控制台页 /admin；Windows/Linux 上真机行为待回归 |
-| 原生移动客户端 | ✅ 源码完成 | Android/iOS 工程与协议/手势完整移植，构建需 Android Studio / Xcode（本机无 SDK） |
+# 一键构建并签名 dist/Palm.app（内嵌 palm-server）
+./scripts/build-macos.sh
 
-已知限制：明文 WS（局域网信任模型，TLS 为可选进阶）、macOS Secure Input 密码框注入会被系统忽略、Linux Wayland 实验性（文本注入暂不支持）、X11 滚动按 40px 量化（见设计文档 §11/§13）。
+# 启动（图标常驻屏幕右上角菜单栏）
+open dist/Palm.app
+```
 
-## 技术栈
+首次使用请点击菜单栏 Palm → **「打开辅助功能设置」** 勾选 Palm，授权后自动生效，无需重启。
 
-| 端 | 技术 |
-| --- | --- |
-| 电脑端 | Rust · axum/hyper · CGEvent · mDNS |
-| 手机端 | Web PWA（TypeScript，零安装零框架） |
-| 传输 | WebSocket（二进制指针帧 + JSON 控制帧，TCP_NODELAY） |
+命令行调试模式：
+
+```bash
+cargo run --release -p palm-server
+```
+
+### 2. Android 手机端
+
+用 Android Studio 打开 `apps/android`，或命令行构建：
+
+```bash
+cd apps/android
+./gradlew testDebugUnitTest assembleRelease
+# 产物：apps/android/app/build/outputs/apk/release/app-release.apk
+```
+
+安装后确保手机与 Mac 在同一 Wi-Fi：
+1. 打开手机 Palm App，在「附近电脑」中点击你的 Mac（或点「扫码配对」扫描菜单栏二维码）；
+2. 在 Mac 菜单栏弹出的配对确认卡片中核对 6 位码并点击 **「允许连接」**，之后自动秒连。
+
+---
+
+## 路线图
+
+- [x] **v2 核心引擎**：协议 v2、macOS 生产级输入/媒体/多屏/剪贴板后端、安全与 UDS 管理面隔离
+- [x] **macOS 桌面端**：原生 SwiftUI 菜单栏伴侣与打包脚本
+- [x] **Android 客户端**：Jetpack Compose、mDNS 自动发现、新版触控引擎、原生键盘辅助条、遥控与剪贴板
+- [ ] **iOS 客户端 v2**：SwiftUI + Bonjour 自动发现 + CoreHaptics（复用 `spec/protocol-v2.md`）
+- [ ] **Web PWA v2**：极简扫码应急版（复用协议 v2 与设计 Token）
+- [ ] **Windows / Linux 后端适配**：同步协议 v2 媒体键、虚拟桌面手势与剪贴板

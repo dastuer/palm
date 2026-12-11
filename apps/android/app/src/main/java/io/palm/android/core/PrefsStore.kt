@@ -1,0 +1,165 @@
+package io.palm.android.core
+
+import android.content.Context
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.UUID
+
+enum class ThemeMode { SYSTEM, DARK, LIGHT }
+
+data class PairedHost(
+    val serverId: String,
+    val name: String,
+    val address: String,
+    val os: String,
+    val cred: String,
+    val lastUsedMs: Long,
+)
+
+data class AppPrefs(
+    val sensitivity: Float = 1.0f,
+    val scrollSpeed: Float = 1.0f,
+    val acceleration: Boolean = true,
+    val tapToClick: Boolean = true,
+    val tapAndDrag: Boolean = true,
+    val longPressDrag: Boolean = true,
+    val longPressMs: Int = 420,
+    val showClickBar: Boolean = false,
+    val hapticsEnabled: Boolean = true,
+    val keepScreenOn: Boolean = true,
+    val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val imeLiveMode: Boolean = true,
+    val onboardingDismissed: Boolean = false,
+)
+
+/**
+ * Reactive persistence for Palm v2 preferences and paired computers.
+ */
+class PrefsStore(context: Context) {
+    private val sp = context.getSharedPreferences("palm_v2", Context.MODE_PRIVATE)
+
+    val deviceId: String = sp.getString("device_id", null)
+        ?: UUID.randomUUID().toString().also { sp.edit().putString("device_id", it).apply() }
+
+    private val _prefs = MutableStateFlow(loadPrefs())
+    val prefs: StateFlow<AppPrefs> = _prefs.asStateFlow()
+
+    private val _hosts = MutableStateFlow(loadHosts())
+    val hosts: StateFlow<List<PairedHost>> = _hosts.asStateFlow()
+
+    var lastServerId: String?
+        get() = sp.getString("last_server_id", null)
+        set(value) = sp.edit().putString("last_server_id", value).apply()
+
+    fun updatePrefs(transform: (AppPrefs) -> AppPrefs) {
+        val next = transform(_prefs.value)
+        _prefs.value = next
+        sp.edit()
+            .putFloat("sens", next.sensitivity)
+            .putFloat("scroll_speed", next.scrollSpeed)
+            .putBoolean("accel", next.acceleration)
+            .putBoolean("tap_click", next.tapToClick)
+            .putBoolean("tap_drag", next.tapAndDrag)
+            .putBoolean("lp_drag", next.longPressDrag)
+            .putInt("lp_ms", next.longPressMs)
+            .putBoolean("click_bar", next.showClickBar)
+            .putBoolean("haptics", next.hapticsEnabled)
+            .putBoolean("keep_on", next.keepScreenOn)
+            .putString("theme", next.themeMode.name)
+            .putBoolean("ime_live", next.imeLiveMode)
+            .putBoolean("onboarded", next.onboardingDismissed)
+            .apply()
+    }
+
+    fun upsertHost(host: PairedHost) {
+        val list = _hosts.value.toMutableList()
+        val idx = list.indexOfFirst { it.serverId == host.serverId }
+        if (idx >= 0) {
+            list[idx] = host
+        } else {
+            list.add(0, host)
+        }
+        val sorted = list.sortedByDescending { it.lastUsedMs }
+        _hosts.value = sorted
+        saveHosts(sorted)
+        lastServerId = host.serverId
+    }
+
+    fun updateHostAddressIfKnown(serverId: String, newAddress: String, newName: String? = null) {
+        val list = _hosts.value.toMutableList()
+        val idx = list.indexOfFirst { it.serverId == serverId }
+        if (idx < 0) return
+        val old = list[idx]
+        if (old.address == newAddress && (newName == null || old.name == newName)) return
+        list[idx] = old.copy(
+            address = newAddress,
+            name = newName?.takeIf { it.isNotBlank() } ?: old.name,
+        )
+        _hosts.value = list
+        saveHosts(list)
+    }
+
+    fun removeHost(serverId: String) {
+        val filtered = _hosts.value.filterNot { it.serverId == serverId }
+        _hosts.value = filtered
+        saveHosts(filtered)
+        if (lastServerId == serverId) {
+            lastServerId = null
+        }
+    }
+
+    fun findHostById(serverId: String): PairedHost? = _hosts.value.firstOrNull { it.serverId == serverId }
+
+    private fun loadPrefs(): AppPrefs = AppPrefs(
+        sensitivity = sp.getFloat("sens", 1.0f),
+        scrollSpeed = sp.getFloat("scroll_speed", 1.0f),
+        acceleration = sp.getBoolean("accel", true),
+        tapToClick = sp.getBoolean("tap_click", true),
+        tapAndDrag = sp.getBoolean("tap_drag", true),
+        longPressDrag = sp.getBoolean("lp_drag", true),
+        longPressMs = sp.getInt("lp_ms", 420),
+        showClickBar = sp.getBoolean("click_bar", false),
+        hapticsEnabled = sp.getBoolean("haptics", true),
+        keepScreenOn = sp.getBoolean("keep_on", true),
+        themeMode = runCatching { ThemeMode.valueOf(sp.getString("theme", "SYSTEM") ?: "SYSTEM") }
+            .getOrDefault(ThemeMode.SYSTEM),
+        imeLiveMode = sp.getBoolean("ime_live", true),
+        onboardingDismissed = sp.getBoolean("onboarded", false),
+    )
+
+    private fun loadHosts(): List<PairedHost> {
+        val raw = sp.getString("hosts_v2", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                PairedHost(
+                    serverId = o.getString("serverId"),
+                    name = o.optString("name", "Mac"),
+                    address = o.getString("address"),
+                    os = o.optString("os", "macos"),
+                    cred = o.getString("cred"),
+                    lastUsedMs = o.optLong("lastUsedMs", 0L),
+                )
+            }.sortedByDescending { it.lastUsedMs }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun saveHosts(list: List<PairedHost>) {
+        val arr = JSONArray()
+        for (h in list) {
+            arr.put(JSONObject().apply {
+                put("serverId", h.serverId)
+                put("name", h.name)
+                put("address", h.address)
+                put("os", h.os)
+                put("cred", h.cred)
+                put("lastUsedMs", h.lastUsedMs)
+            })
+        }
+        sp.edit().putString("hosts_v2", arr.toString()).apply()
+    }
+}

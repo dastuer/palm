@@ -10,7 +10,7 @@ final class TouchpadView: UIView {
         isMultipleTouchEnabled = true
         backgroundColor = UIColor(red: 0.059, green: 0.067, blue: 0.082, alpha: 1)
         let hint = UILabel()
-        hint.text = "触控板\n单指点按 · 双指滚动 · 长按拖拽"
+        hint.text = "触控板\n点按=左键 · 双指滚动 · 长按拖拽"
         hint.numberOfLines = 0
         hint.textColor = UIColor(red: 0.55, green: 0.58, blue: 0.64, alpha: 0.6)
         hint.textAlignment = .center

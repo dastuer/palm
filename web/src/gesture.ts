@@ -26,9 +26,8 @@ type State = "idle" | "pending" | "move" | "drag" | "scroll" | "three" | "freeze
 
 const TAP_MS = 200; // tap 时长阈值
 const DEAD_ZONE = 8; // tap 判定死区 px
-const PINCH_ENTER = 10; // 距离变化超过该值进入捏合
+const PINCH_RATIO = 0.25; // 双指间距相对变化超过该比例才进入捏合
 const THREE_THRESH = 30; // 三指位移阈值
-const DBL_TAP_MS = 300;
 const INERTIA_LAMBDA = 0.92; // 惯性衰减/帧（§5.2）
 const INERTIA_STOP_PX = 2; // 帧位移 <2px 停
 const V_MAX = 2.0; // 加速曲线参考速度 px/ms
@@ -52,15 +51,17 @@ export class GestureEngine {
   private scrollIds: number[] = [];
   private twoCenter: Pt = { x: 0, y: 0 };
   private twoDist = 0;
+  private twoDistStart = 0; // 双指起始间距（捏合判定基准）
   private twoStartT = 0;
   private twoMoved = 0;
   private pinchMode = false;
+  private scrollArmed = false; // 起步死区已越过
+  private scrollArmedDist = 0;
   private samples: { t: number; x: number; y: number }[] = [];
 
   private threeAnchor: Pt = { x: 0, y: 0 };
   private threeFired = false;
 
-  private lastTapEnd = 0;
   private rafId = 0;
   private lastRafT = 0;
   private inertiaV = { x: 0, y: 0 };
@@ -155,6 +156,11 @@ export class GestureEngine {
     this.ensureRaf();
   };
 
+  /** 触控区轻点 = 鼠标左键，抬手立即发送 */
+  private handleTap() {
+    this.send(tapFrame(BTN.LEFT, 1));
+  }
+
   private enterDrag() {
     if (this.state !== "pending") return;
     this.state = "drag";
@@ -169,11 +175,14 @@ export class GestureEngine {
     this.sacc = { dx: 0, dy: 0 };
     this.pacc = 0;
     this.pinchMode = false;
+    this.scrollArmed = false;
+    this.scrollArmedDist = 0;
     const ids = [...this.pts.keys()].slice(0, 2);
     this.scrollIds = ids;
     const [a, b] = ids.map((id) => this.pts.get(id)!);
     this.twoCenter = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
     this.twoDist = Math.hypot(a.x - b.x, a.y - b.y);
+    this.twoDistStart = this.twoDist;
     this.twoStartT = performance.now();
     this.twoMoved = 0;
     this.samples = [{ t: this.twoStartT, x: this.twoCenter.x, y: this.twoCenter.y }];
@@ -189,9 +198,79 @@ export class GestureEngine {
     if (!this.pts.has(e.pointerId)) return;
     const evs = e.getCoalescedEvents?.() ?? [];
     if (evs.length === 0) evs.push(e);
+    // 先把这一批位置全部更新，再统一算一次位移：
+    // 逐样本"更新—计算"会拿另一指的上一个时刻位置算中心，
+    // 中心在两步之间来回跳（一上一下时尤其明显），并把位移重复累加。
     for (const ce of evs) this.applyMove(ce);
+    this.onMoveBatch();
     this.ensureRaf();
   };
+
+  /** 一批触点位置更新完毕后，按当前状态统一处理一次 */
+  private onMoveBatch() {
+    switch (this.state) {
+      case "scroll":
+        this.updateScroll();
+        break;
+      case "three": {
+        if (this.threeFired) break;
+        const c = this.center([...this.pts.values()]);
+        const dx3 = c.x - this.threeAnchor.x;
+        const dy3 = c.y - this.threeAnchor.y;
+        if (Math.hypot(dx3, dy3) > THREE_THRESH) {
+          this.threeFired = true;
+          if (Math.abs(dx3) > Math.abs(dy3)) {
+            this.send(gestureFrame(dx3 > 0 ? GESTURE_ID.RIGHT : GESTURE_ID.LEFT));
+          } else {
+            this.send(gestureFrame(dy3 > 0 ? GESTURE_ID.DOWN : GESTURE_ID.UP));
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  /** 双指滚动/捏合判定（每批按全体触点算一次，不再逐指）。 */
+  private updateScroll() {
+    if (this.scrollIds.length < 2) return;
+    const a = this.pts.get(this.scrollIds[0]);
+    const b = this.pts.get(this.scrollIds[1]);
+    if (!a || !b) return;
+    const c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const d = Math.hypot(a.x - b.x, a.y - b.y);
+
+    // 捏合判定用"相对起始间距的比例"，不用绝对像素：
+    // 两指一上一下竖直分开时起始间距很大，平行滑动时手指间角度微小差异造成的
+    // 间距变化也会达到几十 px —— 绝对阈值会被轻易越过，pinchMode 一旦点亮
+    // 滚动就彻底失效。按比例看 2% 属于纯抖动，真正的捏合缩放通常有 30% 以上。
+    const ratio = this.twoDistStart > 1 ? Math.abs(d - this.twoDistStart) / this.twoDistStart : 0;
+    if (!this.pinchMode && ratio > PINCH_RATIO && Math.abs(d - this.twoDistStart) > DEAD_ZONE) {
+      this.pinchMode = true;
+    }
+
+    const mcx = c.x - this.twoCenter.x;
+    const mcy = c.y - this.twoCenter.y;
+    this.twoMoved += Math.hypot(mcx, mcy);
+
+    if (this.pinchMode) {
+      this.pacc += d - this.twoDist;
+    } else if (!this.scrollArmed) {
+      // 滚动起步死区：吃掉手指刚落下时的轻微晃动
+      this.scrollArmedDist += Math.hypot(mcx, mcy);
+      if (this.scrollArmedDist > DEAD_ZONE) this.scrollArmed = true;
+    } else {
+      this.sacc.dx += mcx;
+      this.sacc.dy += mcy;
+    }
+    this.twoCenter = c;
+    this.twoDist = d;
+
+    const now = performance.now();
+    this.samples.push({ t: now, x: c.x, y: c.y });
+    while (this.samples.length > 2 && now - this.samples[0].t > 100) this.samples.shift();
+  }
 
   private applyMove(e: PointerEvent) {
     const p = this.pts.get(e.pointerId);
@@ -221,66 +300,29 @@ export class GestureEngine {
         this.acc.dy += dy;
         break;
       }
-      case "scroll": {
-        if (!this.scrollIds.includes(e.pointerId)) return;
-        const [a, b] = this.scrollIds.map((id) => this.pts.get(id));
-        if (!a || !b) return;
-        const c = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-        const d = Math.hypot(a.x - b.x, a.y - b.y);
-        this.twoMoved += Math.hypot(c.x - this.twoCenter.x, c.y - this.twoCenter.y);
-        if (!this.pinchMode && Math.abs(d - this.twoDist) > PINCH_ENTER) {
-          this.pinchMode = true;
-        }
-        if (this.pinchMode) {
-          this.pacc += d - this.twoDist;
-        } else {
-          this.sacc.dx += c.x - this.twoCenter.x;
-          this.sacc.dy += c.y - this.twoCenter.y;
-        }
-        this.twoCenter = c;
-        this.twoDist = d;
-        const now = performance.now();
-        this.samples.push({ t: now, x: c.x, y: c.y });
-        while (this.samples.length > 2 && now - this.samples[0].t > 100) this.samples.shift();
-        break;
-      }
-      case "three": {
-        if (this.threeFired) return;
-        const c = this.center([...this.pts.values()]);
-        const dx3 = c.x - this.threeAnchor.x;
-        const dy3 = c.y - this.threeAnchor.y;
-        if (Math.hypot(dx3, dy3) > THREE_THRESH) {
-          this.threeFired = true;
-          if (Math.abs(dx3) > Math.abs(dy3)) {
-            this.send(gestureFrame(dx3 > 0 ? GESTURE_ID.RIGHT : GESTURE_ID.LEFT));
-          } else {
-            this.send(gestureFrame(dy3 > 0 ? GESTURE_ID.DOWN : GESTURE_ID.UP));
-          }
-        }
-        break;
-      }
       default:
+        // scroll/three 在 onMoveBatch 里按整批统一处理
         break;
     }
   }
 
   private onUp = (e: PointerEvent, cancel = false) => {
     if (!this.pts.has(e.pointerId)) return;
+    // 先取抬手位置再移除：tap 距离判定要用它（移除后查不到 = 永远不成 tap）
+    const released = { x: e.clientX, y: e.clientY };
     this.pts.delete(e.pointerId);
     const now = performance.now();
 
     switch (this.state) {
       case "pending": {
         clearTimeout(this.longTimer);
-        const main = this.pts.get(this.mainId);
+        const main = this.mainId === e.pointerId ? released : this.pts.get(this.mainId);
         const dt = now - this.downT;
         const moved = main
           ? Math.hypot(main.x - this.mainAnchor.x, main.y - this.mainAnchor.y)
           : Infinity;
         if (!cancel && this.opts.tapEnabled && dt < TAP_MS && moved <= DEAD_ZONE) {
-          const count = now - this.lastTapEnd < DBL_TAP_MS ? 2 : 1;
-          this.send(tapFrame(BTN.LEFT, count));
-          this.lastTapEnd = now;
+          this.handleTap();
         }
         if (this.pts.size === 1) {
           // 剩余单指重新进入 pending
@@ -364,15 +406,23 @@ export class GestureEngine {
     }
     if (this.state === "scroll") {
       if (this.pinchMode) {
-        if (this.pacc !== 0) {
-          this.send(pinchFrame(this.pacc, 0, 0));
-          this.pacc = 0;
+        // 不足 1px 的累计量留到下一帧，避免慢速捏合被截成 0 丢掉
+        const di = Math.trunc(this.pacc);
+        if (di !== 0) {
+          this.send(pinchFrame(di, 0, 0));
+          this.pacc -= di;
         }
-      } else if (this.sacc.dx !== 0 || this.sacc.dy !== 0) {
-        this.send(
-          scrollFrame(this.sacc.dx * this.opts.scrollSpeed, this.sacc.dy * this.opts.scrollSpeed),
-        );
-        this.sacc = { dx: 0, dy: 0 };
+      } else {
+        // 慢速滚动时每帧不足 1px：取整后把小数留在累计量里，避免位移被丢光
+        const wx = this.sacc.dx * this.opts.scrollSpeed;
+        const wy = this.sacc.dy * this.opts.scrollSpeed;
+        const ix = Math.trunc(wx);
+        const iy = Math.trunc(wy);
+        if (ix !== 0 || iy !== 0) {
+          this.send(scrollFrame(ix, iy));
+          this.sacc.dx = (wx - ix) / this.opts.scrollSpeed;
+          this.sacc.dy = (wy - iy) / this.opts.scrollSpeed;
+        }
       }
     }
 

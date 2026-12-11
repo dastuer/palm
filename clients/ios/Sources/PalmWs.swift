@@ -23,6 +23,10 @@ final class PalmWs: NSObject {
     private var lastPingSent = 0.0
     private var pingTimer: Timer?
     private var closedByUs = false
+    /// 挂起：用户主动解除配对/未选择电脑时，不自动连接、不重连（用户点连接才恢复）
+    private(set) var suspended = true
+    /// 当前电脑名称（welcome 下发）：设备列表展示与"已连接"提示都用它
+    private(set) var computerName: String?
     /// 连接代数：close/connect 递增，把旧 task 的在途回调全部作废（避免 close→connect 竞态导致双重连接）
     private var generation = 0
     /// 本次连接的配对尝试进度（0=cred 1=open 2=token 3=放弃），防回环
@@ -30,15 +34,28 @@ final class PalmWs: NSObject {
 
     override init() {
         super.init()
-        // 锁屏/切后台回来立即重连（§1.3）
+        // 锁屏/切后台回来立即重连（§1.3）；挂起状态不自动连
         NotificationCenter.default.addObserver(
             forName: Notification.Name("palm.reconnect"), object: nil, queue: .main
         ) { [weak self] _ in
-            if self?.task?.state != .running { self?.connect() }
+            guard let self, !self.suspended, self.task?.state != .running else { return }
+            self.connect()
         }
     }
 
+    /// 允许连接（用户选择电脑/扫码配对后调用）
+    func resume() {
+        suspended = false
+    }
+
+    /// 挂起连接：断开且不再自动重连（解除配对、或从未选择电脑时）
+    func suspend() {
+        suspended = true
+        close()
+    }
+
     func connect() {
+        guard !suspended else { return }
         generation += 1
         let gen = generation
         closedByUs = false
@@ -127,6 +144,11 @@ final class PalmWs: NSObject {
             switch v["t"] as? String {
             case "welcome":
                 self.retry = 0
+                // 电脑名称记到设备列表：未连接时列表也要显示友好名称
+                if let name = v["name"] as? String, !name.isEmpty {
+                    self.computerName = name
+                    self.updateDeviceName(name)
+                }
                 self.listener?.onState("pending", detail: nil)
                 self.listener?.onWelcome(v["cfg"] as? [String: Any] ?? [:], trusted: v["trusted"] as? Bool ?? false)
                 // 配对逐级回退：长期凭证（免配）→ 免配对码直连 → 一次性 token
@@ -139,7 +161,12 @@ final class PalmWs: NSObject {
                 if let c = v["cred"] as? String, !c.isEmpty { self.store.cred = c }
                 // 一次性 token 用完即清，避免下次误报"二维码已失效"
                 self.store.token = nil
-                self.listener?.onPaired(v["name"] as? String ?? "device")
+                // 注意：pair_ok.name 是**手机**的 UA 名（服务端给自己的设备表用的），
+                // 绝不能拿来当电脑名。旧服务端 welcome 无 name → 保持地址占位，等新服务端补上。
+                if let addr = self.store.serverAddress {
+                    self.store.touchDevice(address: addr, cred: self.store.cred)
+                }
+                self.listener?.onPaired(self.computerName ?? self.store.serverAddress ?? "device")
                 self.startPing()
             case "pair_need_pin":
                 self.listener?.onPinNeeded()
@@ -209,6 +236,50 @@ final class PalmWs: NSObject {
         send(["t": "pair", "mode": "pin", "pin": pin])
     }
 
+    /// 切换到某台已配对电脑：载入地址与凭证后立即连接
+    func connect(to device: PairedDevice) {
+        close()
+        store.serverAddress = device.address
+        store.cred = device.cred
+        store.token = nil
+        store.touchDevice(address: device.address, name: device.name, cred: device.cred)
+        suspended = false
+        connect()
+    }
+
+    /// 用扫码/手输的地址 + token 配对（新电脑）
+    func pair(address: String, token: String?) {
+        close()
+        store.serverAddress = address
+        store.cred = nil
+        store.token = token
+        // 老记录同地址时保留，等 pair_ok 回来更新名称与 cred
+        store.touchDevice(address: address)
+        suspended = false
+        connect()
+    }
+
+    /// 电脑名称随 welcome 更新到设备列表（未连接时列表也能显示可读名称）
+    private func updateDeviceName(_ name: String) {
+        guard let addr = store.serverAddress else { return }
+        store.touchDevice(address: addr, name: name)
+    }
+
+    /// 解析电脑端配对链接 / 裸地址：返回 (ip:port, token)
+    static func parseLink(_ raw: String) -> (address: String?, token: String?) {
+        var address: String?
+        var token: String?
+        if let r = raw.range(of: #"t=([0-9a-fA-F]{8,64})"#, options: .regularExpression) {
+            token = String(raw[r]).replacingOccurrences(of: "t=", with: "")
+        }
+        if let r = raw.range(of: #"https?://([^/:\s]+:\d+)"#, options: .regularExpression) {
+            address = String(raw[r])
+                .replacingOccurrences(of: "http://", with: "")
+                .replacingOccurrences(of: "https://", with: "")
+        }
+        return (address, token)
+    }
+
     /// 逐级配对：cred → open（免配对码直连）→ token，失败自动降级
     private func attemptPair() {
         if pairStage == 0, let cred = store.cred {
@@ -234,5 +305,51 @@ final class PalmWs: NSObject {
         pingTimer?.invalidate()
         task?.cancel(with: .normalClosure, reason: nil)
         task = nil
+    }
+
+    /// 探测某台已配对电脑是否在线（短连接：hello → 等 welcome → 关闭）。
+    /// 仅用于设备列表展示状态，不参与配对，也不影响当前连接。
+    static func probe(_ address: String, timeout: TimeInterval = 2.5, done: @escaping (Bool) -> Void) {
+        guard let url = URL(string: "ws://\(address)/ws") else { done(false); return }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = timeout
+        let session = URLSession(configuration: cfg)
+        let task = session.webSocketTask(with: url)
+        let once = OnceFlag()
+        let finish: (Bool) -> Void = { ok in
+            guard once.claim() else { return }
+            task.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+            DispatchQueue.main.async { done(ok) }
+        }
+        task.resume()
+        task.send(.string(#"{"t":"hello","v":1,"ua":"palm-probe","w":0,"h":0,"dpr":1,"touch":true}"#)) { err in
+            if err != nil { finish(false) }
+        }
+        task.receive { result in
+            switch result {
+            case .failure:
+                finish(false)
+            case .success(let msg):
+                if case .string(let text) = msg, text.contains("\"welcome\"") {
+                    finish(true)
+                } else {
+                    finish(false)
+                }
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { finish(false) }
+    }
+}
+
+/// 多回调路径只允许首个生效（probe 的超时/成功/失败会竞争）
+private final class OnceFlag {
+    private let lock = NSLock()
+    private var done = false
+    func claim() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if done { return false }
+        done = true
+        return true
     }
 }

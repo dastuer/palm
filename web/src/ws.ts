@@ -29,6 +29,8 @@ export class PalmConn {
   private pingTimer = 0;
   private lastPingSent = 0;
   private closedByUs = false;
+  /** 挂起：用户解除配对/未选择电脑时不自动连接、不重连（点连接才恢复） */
+  private suspended = false;
   /** 本次连接的配对尝试进度（0=cred 1=open 2=token 3=放弃），防回环 */
   private pairStage = 0;
 
@@ -59,7 +61,19 @@ export class PalmConn {
     return !!this.ws && this.ws.readyState === WebSocket.OPEN;
   }
 
+  /** 允许连接（用户选择电脑/扫码配对后调用） */
+  resume() {
+    this.suspended = false;
+  }
+
+  /** 挂起连接：断开且不再自动重连（解除配对、或从未选择电脑时） */
+  suspend() {
+    this.suspended = true;
+    this.close();
+  }
+
   connect() {
+    if (this.suspended) return;
     this.closedByUs = false;
     clearTimeout(this.retryTimer);
     if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
@@ -86,7 +100,7 @@ export class PalmConn {
     ws.onmessage = (m) => this.onMsg(m.data);
     ws.onclose = () => {
       this.stopPing();
-      if (this.closedByUs) return;
+      if (this.closedByUs || this.suspended) return;
       this.ev.onState("offline");
       const delay = Math.min(300 * 2 ** this.retry++, 2000);
       this.retryTimer = setTimeout(() => this.connect(), delay) as unknown as number;

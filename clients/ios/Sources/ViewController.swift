@@ -17,17 +17,25 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
     private var clickZone: ClickZoneView!
     private var keysPanel: UIView!
     private var settingsPanel: UIView!
-    private var imeField: UITextField!
+    private var imeField: ImeTextField!
     private var tabs: [UIButton] = []
     private var modButtons: [String: UIButton] = [:]
     private var stickyMods: [String] = []
     private var keybar: UIStackView!
-    private var pairBtn: UIButton!
+    private var connectBtn: UIButton!
+    private var disconnectBtn: UIButton!
     private var unpairBtn: UIButton!
+    private var connCard: UIView!
+    private var connNameLabel: UILabel!
+    private var connAddrLabel: UILabel!
+    private var connStateLabel: UILabel!
     private var toastView: UIView?
 
-    private var paired = false
-    private var addrPrompted = false  // need_token 弹窗已自动弹过（防止重连循环反复弹出）
+    private var connState: String?
+    private var connName: String?
+    private var sheet: ConnectSheet?
+    /// 用户主动发起连接后才允许自动重连（解除配对后保持断开，等用户点连接）
+    private var wantsConnection = false
     private var lastState: String?
 
     private var themeBG = UIColor(red: 0.059, green: 0.067, blue: 0.082, alpha: 1)
@@ -58,7 +66,26 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
         engine.haptic = { UIImpactFeedbackGenerator(style: .medium).impactOccurred() }
         touchpad.engine = engine
         applyEngineOpts()
-        ws.connect()
+        startInitialConnection()
+    }
+
+    /// 启动：有已配对电脑 → 直接连（用户上次选中的那台），没有 → 才弹连接面板。
+    /// 已配对但用户解除过（serverAddress 为空）→ 保持静默，不弹窗也不重连。
+    private func startInitialConnection() {
+        let devices = store.devices
+        guard !devices.isEmpty else {
+            ws.suspend()
+            showConnectSheet()
+            return
+        }
+        if let addr = store.serverAddress, devices.contains(where: { $0.address == addr }) {
+            wantsConnection = true
+            ws.resume()
+            ws.connect()
+        } else {
+            // 记住过多台电脑但没有选中项：等用户从列表选择，不自动连
+            ws.suspend()
+        }
     }
 
     override var prefersStatusBarHidden: Bool { false }
@@ -72,6 +99,9 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
         b.backgroundColor = themeBtn
         b.layer.cornerRadius = 10
         b.titleLabel?.font = .systemFont(ofSize: 15, weight: .medium)
+        b.titleLabel?.numberOfLines = 1
+        b.titleLabel?.adjustsFontSizeToFitWidth = true
+        b.titleLabel?.minimumScaleFactor = 0.7
         b.addAction(UIAction { _ in action() }, for: .touchUpInside)
         return b
     }
@@ -81,6 +111,45 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
         b.titleLabel?.font = .systemFont(ofSize: 14, weight: .regular)
         b.layer.cornerRadius = 8
         return b
+    }
+
+    // 键盘面板：所有键统一 44pt 高、行距/键距 8pt。
+    // 9 键行两侧各补半键，键宽与 10 键行严格对齐（用 multiplier 表达比例，与屏宽无关）。
+    private static let keyH: CGFloat = 44
+    private static let keyGap: CGFloat = 8
+
+    private func makeKey(_ title: String, action: @escaping () -> Void) -> UIButton {
+        let b = makeBtn(title, action: action)
+        b.translatesAutoresizingMaskIntoConstraints = false
+        b.heightAnchor.constraint(equalToConstant: Self.keyH).isActive = true
+        return b
+    }
+
+    /// 9 键行：两侧半键占位，键宽与 10 键行完全一致（按行宽比例表达，与屏宽无关）。
+    /// 10 键行每键 = (w - 9g)/10；本行 11 项共 10 个间距，故
+    /// 键 = w/10 - 9g/10，半键 = w/20 - 19g/20，两项之和恰好铺满 w。
+    private func insetRow(_ titles: [String], action: @escaping (String) -> Void) -> UIStackView {
+        let s = UIStackView()
+        s.axis = .horizontal
+        s.distribution = .fill
+        s.spacing = Self.keyGap
+        s.alignment = .fill
+        let g = Self.keyGap
+
+        func pad() -> UIView {
+            let v = UIView()
+            v.translatesAutoresizingMaskIntoConstraints = false
+            v.widthAnchor.constraint(equalTo: s.widthAnchor, multiplier: 1.0 / 20, constant: -g * 19 / 20).isActive = true
+            return v
+        }
+        s.addArrangedSubview(pad())
+        for t in titles {
+            let b = makeKey(t) { action(t) }
+            b.widthAnchor.constraint(equalTo: s.widthAnchor, multiplier: 1.0 / 10, constant: -g * 9 / 10).isActive = true
+            s.addArrangedSubview(b)
+        }
+        s.addArrangedSubview(pad())
+        return s
     }
 
     private func buildTopbar() {
@@ -112,7 +181,7 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
         if idx != 1 { imeField.resignFirstResponder() }
     }
 
-    // 触控板页：手势区（上）+ 左右键区域（下，高度 = 触控板的一半）
+    // 触控板页：手势区（上）+ 左右键区域（下，高度 = 触控区整体高度的 1/4）
     private func buildTouchTab() -> UIView {
         let tab = UIView()
         touchpad = TouchpadView(frame: .zero)
@@ -133,7 +202,8 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
             clickZone.leadingAnchor.constraint(equalTo: tab.leadingAnchor),
             clickZone.trailingAnchor.constraint(equalTo: tab.trailingAnchor),
             clickZone.bottomAnchor.constraint(equalTo: tab.bottomAnchor),
-            clickZone.heightAnchor.constraint(equalTo: touchpad.heightAnchor, multiplier: 0.5),
+            // 触控板:左右键 = 3:1 → 左右键高度 = 触控区整体高度的 1/4
+            clickZone.heightAnchor.constraint(equalTo: touchpad.heightAnchor, multiplier: 1.0 / 3.0),
         ])
         return tab
     }
@@ -143,14 +213,16 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
         panel.backgroundColor = themePanel
         panel.isHidden = true
         var rows: [UIStackView] = []
+        // 等宽 6 键行（媒体/功能/F 键）
         func r(_ titles: [String], handler: @escaping (String) -> Void) -> UIStackView {
-            let s = UIStackView(arrangedSubviews: titles.map { t in makeBtn(t, action: { handler(t) }) })
+            let s = UIStackView(arrangedSubviews: titles.map { t in makeKey(t) { handler(t) } })
+            s.axis = .horizontal
             s.distribution = .fillEqually
-            s.spacing = 6
+            s.spacing = Self.keyGap
             return s
         }
-        rows.append(r(["⏮", "▶/⏸", "⏭", "🔉−", "🔇", "🔊+"]) { k in
-            let media = ["⏮": "prev", "▶/⏸": "play", "⏭": "next", "🔉−": "voldown", "🔇": "mute", "🔊+": "volup"][k]!
+        rows.append(r(["⏮", "⏯", "⏭", "🔉−", "🔇", "🔊+"]) { k in
+            let media = ["⏮": "prev", "⏯": "play", "⏭": "next", "🔉−": "voldown", "🔇": "mute", "🔊+": "volup"][k]!
             self.ws.send(["t": "media", "k": media])
         })
         rows.append(r(["esc", "⇥", "⌫", "⌦", "␣", "↵"]) { k in
@@ -159,19 +231,20 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
         })
         rows.append(r((1...6).map { "F\($0)" }) { self.sendKey($0.lowercased()) })
         rows.append(r((7...12).map { "F\($0)" }) { self.sendKey($0.lowercased()) })
+        // 字母行：10 键行铺满，9 键行两侧补半键以对齐键宽
         rows.append(r(Array("qwertyuiop").map(String.init)) { self.sendChar($0.first!) })
-        rows.append(r(Array("asdfghjkl").map(String.init)) { self.sendChar($0.first!) })
-        rows.append(r(Array("zxcvbnm-/").map(String.init)) { self.sendChar($0.first!) })
+        rows.append(insetRow(Array("asdfghjkl").map(String.init)) { self.sendChar($0.first!) })
+        rows.append(insetRow(Array("zxcvbnm-/").map(String.init)) { self.sendChar($0.first!) })
         let stack = UIStackView(arrangedSubviews: rows)
         stack.axis = .vertical
-        stack.spacing = 6
+        stack.spacing = Self.keyGap
         stack.translatesAutoresizingMaskIntoConstraints = false
         panel.addSubview(stack)
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: panel.topAnchor, constant: 8),
-            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 8),
-            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -8),
-            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: panel.topAnchor, constant: 10),
+            stack.leadingAnchor.constraint(equalTo: panel.leadingAnchor, constant: 10),
+            stack.trailingAnchor.constraint(equalTo: panel.trailingAnchor, constant: -10),
+            stack.bottomAnchor.constraint(equalTo: panel.bottomAnchor, constant: -10),
         ])
         return panel
     }
@@ -295,27 +368,41 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
                    set: { self.store.longPressMs = $0 * 1000; self.applyEngineOpts() }),
         ]))
         stack.addArrangedSubview(sectionLabel("连接"))
-        pairBtn = makeBtn("配对电脑（扫码或输入地址）") {
-            self.addrPrompted = false
-            self.showAddressDialog(nil)
-        }
-        unpairBtn = makeBtn("解除配对") {
-            let confirm = UIAlertController(title: "解除配对", message: "解除后需要重新扫码或输入地址才能连接电脑。确定解除？", preferredStyle: .alert)
-            confirm.addAction(UIAlertAction(title: "解除", style: .destructive) { _ in
-                // 只清本地凭证（服务端吊销走电脑端 /admin，协议与 web 端一致）；
-                // 无论电脑端在不在线都立刻给重新配对入口
-                self.store.cred = nil
-                self.store.token = nil
-                self.ws.close()
-                self.addrPrompted = false
-                self.showAddressDialog(nil)
-                self.ws.connect()
-            })
-            confirm.addAction(UIAlertAction(title: "取消", style: .cancel))
-            self.present(confirm, animated: true)
+        // 当前电脑 + 状态（未连接时提示去选择）
+        connCard = UIView()
+        connCard.backgroundColor = themeBtn
+        connCard.layer.cornerRadius = 12
+        let connInner = UIStackView()
+        connInner.axis = .vertical
+        connInner.spacing = 6
+        connInner.translatesAutoresizingMaskIntoConstraints = false
+        connNameLabel = UILabel()
+        connNameLabel.textColor = themeFG
+        connNameLabel.font = .systemFont(ofSize: 15, weight: .medium)
+        connAddrLabel = UILabel()
+        connAddrLabel.textColor = themeDim
+        connAddrLabel.font = .systemFont(ofSize: 12)
+        connStateLabel = UILabel()
+        connStateLabel.font = .systemFont(ofSize: 12)
+        connInner.addArrangedSubview(connNameLabel)
+        connInner.addArrangedSubview(connAddrLabel)
+        connInner.addArrangedSubview(connStateLabel)
+        connCard.addSubview(connInner)
+        NSLayoutConstraint.activate([
+            connInner.topAnchor.constraint(equalTo: connCard.topAnchor, constant: 12),
+            connInner.bottomAnchor.constraint(equalTo: connCard.bottomAnchor, constant: -12),
+            connInner.leadingAnchor.constraint(equalTo: connCard.leadingAnchor, constant: 14),
+            connInner.trailingAnchor.constraint(equalTo: connCard.trailingAnchor, constant: -14),
+        ])
+        stack.addArrangedSubview(connCard)
+
+        connectBtn = makeBtn("连接 / 切换电脑") { self.showConnectSheet() }
+        disconnectBtn = makeBtn("断开连接") { self.disconnect() }
+        unpairBtn = makeBtn("解除当前配对") {
+            self.confirmUnpair()
         }
         unpairBtn.setTitleColor(themeDanger, for: .normal)
-        stack.addArrangedSubview(card([pairBtn!, unpairBtn!]))
+        stack.addArrangedSubview(card([connectBtn!, disconnectBtn!, unpairBtn!]))
         updateConnectionUI()
 
         stack.setCustomSpacing(6, after: sectionLabel("指针"))
@@ -330,10 +417,84 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
         return scroll
     }
 
-    /** 连接区按钮随配对状态切换：已连接显示"解除配对"，未连接显示"配对电脑" */
+    /** 设置页连接区：当前电脑名称/地址/状态实时刷新，未连接时提示选择 */
     private func updateConnectionUI() {
-        pairBtn?.isHidden = paired
-        unpairBtn?.isHidden = !paired
+        let addr = store.serverAddress
+        let dev = addr.flatMap { store.device($0) }
+        // 名字以"当前地址在设备表里的记录"为准；connName 只是连接过程中的临时值，
+        // 不能压在列表数据之上（否则切换电脑时会残留上一台的名字）
+        let storedName: String? = {
+            guard let n = dev?.name, n != addr else { return nil }
+            return n
+        }()
+        let name = storedName ?? connName
+        connNameLabel.text = name ?? "未选择电脑"
+        if let addr {
+            connAddrLabel.text = addr
+            // 标题已经等于地址时不重复显示地址行
+            connAddrLabel.isHidden = (name == addr)
+        } else {
+            connAddrLabel.text = store.devices.isEmpty ? "还没有配对过电脑" : "从「已配对设备」里选一台"
+            connAddrLabel.isHidden = false
+        }
+        let (stateText, color): (String, UIColor) = {
+            guard wantsConnection else {
+                if addr == nil { return ("未连接", themeDim) }
+                // 有地址但没在连：用户主动断开（配对仍在）
+                return ("已断开，点设备可重连", themeDim)
+            }
+            switch connState {
+            case "paired": return ("已连接", UIColor(red: 0.2, green: 0.78, blue: 0.35, alpha: 1))
+            case "connecting": return ("连接中…", themeAccent)
+            case "pending": return ("配对中…", themeAccent)
+            case "busy": return ("被其他设备占用", themeDanger)
+            case "offline": return ("离线（电脑端未运行？）", themeDanger)
+            case "need_token": return ("需要重新配对", themeDanger)
+            default: return ("未连接", themeDim)
+            }
+        }()
+        connStateLabel.text = stateText
+        connStateLabel.textColor = color
+        // 断开只在确实连着/连着中时可用；解除配对只在有当前电脑时可用
+        let canDisconnect = addr != nil && wantsConnection && (connState == "paired" || connState == "connecting" || connState == "pending" || connState == "busy")
+        disconnectBtn?.isHidden = !canDisconnect
+        unpairBtn?.isHidden = addr == nil
+    }
+
+    /// 断开连接：仅停掉本次连接并保留配对凭证，之后点设备即可重连
+    private func disconnect() {
+        wantsConnection = false
+        ws.suspend()
+        connState = nil
+        updateConnectionUI()
+        sheet?.update(status: currentStatus())
+        showToast("已断开连接（配对已保留）")
+    }
+
+    /// 解除当前电脑的本地配对（不弹窗、不自动重连，保持静默等用户操作）
+    private func confirmUnpair() {
+        guard let addr = store.serverAddress else { return }
+        let name = store.device(addr)?.name ?? addr
+        let confirm = UIAlertController(
+            title: "解除配对",
+            message: "将从本机移除「\(name)」的配对信息。之后需要重新扫码或输入地址才能连接。",
+            preferredStyle: .alert
+        )
+        confirm.addAction(UIAlertAction(title: "解除", style: .destructive) { [weak self] _ in
+            guard let self else { return }
+            self.wantsConnection = false
+            self.ws.suspend()
+            self.store.removeDevice(address: addr)
+            self.store.serverAddress = nil
+            self.store.cred = nil
+            self.store.token = nil
+            self.connState = nil
+            self.connName = nil
+            self.updateConnectionUI()
+            self.showToast("已解除配对")
+        })
+        confirm.addAction(UIAlertAction(title: "取消", style: .cancel))
+        present(confirm, animated: true)
     }
 
     // 键条：修饰键一行 + 方向键/IME 一行，等宽铺满、不滚动；只在触控板页显示
@@ -367,8 +528,12 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
     }
 
     private func buildImeField() {
-        // IME 整句上屏（§5.1）：marked text = 组词中；无 marked 且非空 → 发送并清空
-        imeField = UITextField()
+        // IME 整句上屏（§5.1）：marked text = 组词中；无 marked 且非空 → 发送并清空；
+        // 空文本（只剩哨兵）时按退格 → backspace
+        let field = ImeTextField(frame: .zero)
+        field.onCommit = { [weak self] s in self?.ws.send(["t": "text", "s": s]) }
+        field.onBackspace = { [weak self] in self?.ws.send(["t": "backspace", "n": 1]) }
+        imeField = field
         imeField.delegate = self
         imeField.autocorrectionType = .no
         imeField.autocapitalizationType = .none
@@ -377,18 +542,12 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
         imeField.spellCheckingType = .no
         imeField.returnKeyType = .send
         imeField.alpha = 0.01
-        imeField.addTarget(self, action: #selector(imeChanged), for: .editingChanged)
-    }
-
-    @objc private func imeChanged() {
-        if imeField.markedTextRange == nil, let s = imeField.text, !s.isEmpty {
-            ws.send(["t": "text", "s": s])
-            imeField.text = ""
-        }
     }
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
-        imeField.text = ""
+        let pending = imeField.plainText
+        if !pending.isEmpty { ws.send(["t": "text", "s": pending]) }
+        imeField.reset()
         sendKey("enter")
         return true
     }
@@ -523,75 +682,107 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
         }
     }
 
-    // ---- 配对 ----
+    // ---- 连接面板 ----
 
-    private func parsePalmUrl(_ v: String) {
-        if let tok = v.range(of: #"t=([0-9a-fA-F]{8,64})"#, options: .regularExpression) {
-            store.token = String(v[tok]).replacingOccurrences(of: "t=", with: "")
-            store.cred = nil
+    /// 打开连接面板（设备列表 + 扫码 + 手动输入）
+    private func showConnectSheet() {
+        // 已在展示则只刷新状态
+        if let s = sheet, s.presentingViewController != nil {
+            s.update(status: currentStatus())
+            return
         }
-        if let host = v.range(of: #"https?://([^/:]+:\d+)"#, options: .regularExpression) {
-            let u = String(v[host]).replacingOccurrences(of: "http://", with: "").replacingOccurrences(of: "https://", with: "")
-            store.serverAddress = u
-        } else if v.contains(":") {
-            store.serverAddress = v
+        let s = ConnectSheet()
+        s.devices = store.devices
+        s.status = currentStatus()
+        s.onConnect = { [weak self] dev in
+            guard let self else { return }
+            self.wantsConnection = true
+            self.connState = "connecting"
+            // 名字交给设备表（updateConnectionUI 会按新地址取），这里清空避免残留上一台的名字
+            self.connName = nil
+            self.ws.resume()
+            self.ws.connect(to: dev)
+            self.updateConnectionUI()
         }
+        s.onAlreadyConnected = { [weak self] dev in
+            self?.showToast("已在连接「\(dev.name.isEmpty ? dev.address : dev.name)」")
+        }
+        s.onPair = { [weak self] addr, token in
+            guard let self else { return }
+            self.wantsConnection = true
+            self.connState = "connecting"
+            self.connName = nil
+            self.ws.pair(address: addr, token: token)
+            self.updateConnectionUI()
+        }
+        s.onSubmitPin = { [weak self] pin in self?.ws.submitPin(pin) }
+        s.onScan = { [weak self] in self?.presentScanner() }
+        s.onRemoveDevice = { [weak self] dev in
+            guard let self else { return }
+            // 移除的就是当前电脑：等同解除配对，回到未选中状态（保持静默）
+            if self.store.serverAddress == dev.address {
+                self.wantsConnection = false
+                self.ws.suspend()
+                self.store.serverAddress = nil
+                self.store.cred = nil
+                self.connState = nil
+                self.connName = nil
+            }
+            self.updateConnectionUI()
+        }
+        s.onDismiss = { [weak self] in self?.sheet = nil }
+        sheet = s
+        s.present(from: self)
     }
 
-    private func showAddressDialog(_ detail: String?) {
-        let alert = UIAlertController(title: "连接电脑", message: detail ?? "在电脑端运行 palm，扫码或粘贴完整链接", preferredStyle: .alert)
-        alert.addTextField {
-            $0.placeholder = "http://192.168.x.x:8787/#/t=… 或 ip:port"
-            $0.text = self.store.serverAddress
-        }
-        alert.addAction(UIAlertAction(title: "📷 扫码", style: .default) { _ in self.presentScanner() })
-        alert.addAction(UIAlertAction(title: "连接", style: .default) { _ in
-            let v = alert.textFields?.first?.text?.trimmingCharacters(in: .whitespaces) ?? ""
-            self.parsePalmUrl(v)
-            self.addrPrompted = false
-            self.ws.close()
-            self.ws.connect()
-        })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        present(alert, animated: true)
+    private func currentStatus() -> ConnectSheet.ConnStatus {
+        ConnectSheet.ConnStatus(address: store.serverAddress, state: connState, name: connName)
     }
 
     private func presentScanner() {
         let s = ScannerViewController()
         s.onCode = { [weak self] code in
             guard let self else { return }
-            self.parsePalmUrl(code)
-            self.addrPrompted = false
-            self.ws.close()
-            self.ws.connect()
+            let parsed = PalmWs.parseLink(code)
+            guard let addr = parsed.address ?? (code.contains(":") ? code : nil) else {
+                self.showToast("二维码里没有 Palm 地址")
+                return
+            }
+            self.wantsConnection = true
+            self.connState = "connecting"
+            self.connName = nil
+            self.ws.pair(address: addr, token: parsed.token)
+            self.updateConnectionUI()
         }
         present(s, animated: true)
     }
 
     private func showPinDialog() {
-        let alert = UIAlertController(title: "输入配对 PIN", message: "电脑端 palm.toml [pairing] pin", preferredStyle: .alert)
-        alert.addTextField { $0.keyboardType = .numberPad; $0.placeholder = "4 位 PIN" }
-        alert.addAction(UIAlertAction(title: "确认", style: .default) { _ in
-            self.ws.submitPin(alert.textFields?.first?.text?.trimmingCharacters(in: .whitespaces) ?? "")
-        })
-        alert.addAction(UIAlertAction(title: "取消", style: .cancel))
-        present(alert, animated: true)
+        // PIN 输入已并入连接面板（统一样式），这里只在面板未展示时兜底弹出面板
+        if let s = sheet, s.presentingViewController != nil {
+            s.update(status: currentStatus())
+            s.showPinEntry()
+        } else {
+            showConnectSheet()
+            sheet?.showPinEntry()
+        }
     }
 
     // ---- PalmWs.Listener ----
 
     func onState(_ state: String, detail: String?) {
-        paired = state == "paired"
+        connState = state
+        if state == "paired" { wantsConnection = true }
         updateConnectionUI()
+        sheet?.update(status: currentStatus())
         // 连接失败：状态变化时提示一次原因（PalmWs 只在每轮重连的首次失败上报，不会刷屏）
         if state != lastState, state == "offline", let d = detail {
             showToast("连接失败：\(d)")
         }
         lastState = state
-        // 未配对提示弹窗：一轮流程只自动弹一次，用户取消后不再反复弹出（可从设置页"配对电脑"手动打开）
-        if state == "need_token", !addrPrompted {
-            addrPrompted = true
-            showAddressDialog(detail)
+        // 只在用户主动想连（wantsConnection）时才提示重配；解除配对后保持静默，不弹任何窗
+        if state == "need_token", wantsConnection {
+            showToast(detail ?? "需要重新配对")
         } else if state == "busy", let d = detail {
             showToast(d)
         }
@@ -614,6 +805,10 @@ final class ViewController: UIViewController, PalmWs.Listener, UITextFieldDelega
     }
 
     func onPaired(_ name: String) {
+        connName = name
+        wantsConnection = true
+        updateConnectionUI()
+        sheet?.update(status: currentStatus())
         showToast("已连接：\(name)")
     }
 

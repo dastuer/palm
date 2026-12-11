@@ -1,0 +1,43 @@
+{
+  "version": 2,
+  "description": "Cross-platform golden vectors for Palm v2 Q4 encoding, acceleration curve, and sub-pixel accumulation.",
+  "q4_scale": 16,
+  "move_frames": [
+    { "dx": 0.5, "dy": -0.25, "bytes_hex": "010800fcff" },
+    { "dx": 10.0, "dy": -10.0, "bytes_hex": "01a00060ff" },
+    { "dx": -1.5, "dy": 3.75, "bytes_hex": "01e8ff3c00" }
+  ],
+  "scroll_frames": [
+    { "phase": 1, "dx": 0.0, "dy": 2.5, "bytes_hex": "020100002800" },
+    { "phase": 5, "dx": -1.0, "dy": -4.0, "bytes_hex": "0205f0ffc0ff" },
+    { "phase": 7, "dx": 0.0, "dy": 0.0, "bytes_hex": "020700000000" }
+  ],
+  "button_frames": [
+    { "btn": 0, "action": 2, "count": 1, "bytes_hex": "03000201" },
+    { "btn": 0, "action": 2, "count": 2, "bytes_hex": "03000202" },
+    { "btn": 1, "action": 1, "count": 0, "bytes_hex": "03010100" }
+  ],
+  "pinch_frames": [
+    { "phase": 2, "delta_permille": 120, "bytes_hex": "04027800" },
+    { "phase": 2, "delta_permille": -80, "bytes_hex": "0402b0ff" }
+  ],
+  "gesture_frames": [
+    { "fingers": 3, "direction": 0, "bytes_hex": "050300" },
+    { "fingers": 3, "direction": 3, "bytes_hex": "050303" }
+  ],
+  "udp_move_packets": [
+    { "token_hex": "0102030405060708", "seq": 1, "cum_x_q4": 16, "cum_y_q4": -32, "bytes_hex": "0108070605040302010100000010000000e0ffffff" },
+    { "token_hex": "deadbeefcafebabe", "seq": 42, "cum_x_q4": -128, "cum_y_q4": 256, "bytes_hex": "01bebafecaefbeadde2a00000080ffffff00010000" }
+  ],
+  "acceleration_curve": {
+    "formula": "t = clamp((speed_dp_per_sec - 35) / 1065, 0, 1); smooth = t * t * (3 - 2 * t); gain = sens * (0.90 + 3.30 * smooth)",
+    "sens": 1.0,
+    "samples": [
+      { "speed_dp_per_sec": 20.0, "expected_gain": 0.90, "tolerance": 0.001 },
+      { "speed_dp_per_sec": 35.0, "expected_gain": 0.90, "tolerance": 0.001 },
+      { "speed_dp_per_sec": 567.5, "expected_gain": 2.55, "tolerance": 0.005 },
+      { "speed_dp_per_sec": 1100.0, "expected_gain": 4.20, "tolerance": 0.001 },
+      { "speed_dp_per_sec": 2500.0, "expected_gain": 4.20, "tolerance": 0.001 }
+    ]
+  }
+}

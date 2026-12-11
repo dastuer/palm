@@ -1,0 +1,415 @@
+package io.palm.android.ui
+
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Switch
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import io.palm.android.BuildConfig
+import io.palm.android.core.AppPrefs
+import io.palm.android.core.HostPrefsState
+import io.palm.android.core.ThemeMode
+import io.palm.android.ui.theme.LocalPalmPalette
+import kotlin.math.roundToInt
+
+private val GESTURE_OPTIONS = listOf(
+    "mission_control" to "调度中心",
+    "app_expose" to "应用窗口 (Exposé)",
+    "space_left" to "切换到左侧桌面",
+    "space_right" to "切换到右侧桌面",
+    "show_desktop" to "显示桌面",
+    "screenshot" to "区域截屏",
+    "lock_screen" to "锁定屏幕",
+    "none" to "无动作",
+)
+
+@Composable
+fun SettingsScreen(
+    prefs: AppPrefs,
+    hostPrefs: HostPrefsState,
+    isConnected: Boolean,
+    onUpdatePrefs: ((AppPrefs) -> AppPrefs) -> Unit,
+    onUpdateHostPrefs: (
+        naturalScroll: Boolean?,
+        g3Up: String?,
+        g3Down: String?,
+        g3Left: String?,
+        g3Right: String?,
+    ) -> Unit,
+    onBack: () -> Unit,
+) {
+    val p = LocalPalmPalette.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(p.canvas)
+            .statusBarsPadding()
+            .navigationBarsPadding(),
+    ) {
+        // Top bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "返回", tint = p.textPrimary)
+            }
+            Text(
+                text = "设置",
+                fontSize = 19.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p.textPrimary,
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            SettingsCard("触控手感") {
+                SliderRow(
+                    title = "指针灵敏度",
+                    valueLabel = String.format("%.1f×", prefs.sensitivity),
+                    value = prefs.sensitivity,
+                    range = 0.3f..3.0f,
+                    onChange = { v -> onUpdatePrefs { it.copy(sensitivity = (v * 10).roundToInt() / 10f) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "指针加速曲线",
+                    subtitle = "慢滑精细瞄准，快甩轻松跨越整屏（对齐 MacBook）",
+                    checked = prefs.acceleration,
+                    onChecked = { v -> onUpdatePrefs { it.copy(acceleration = v) } },
+                )
+                SettingsDivider()
+                SliderRow(
+                    title = "双指滚动速度",
+                    valueLabel = String.format("%.1f×", prefs.scrollSpeed),
+                    value = prefs.scrollSpeed,
+                    range = 0.3f..3.0f,
+                    onChange = { v -> onUpdatePrefs { it.copy(scrollSpeed = (v * 10).roundToInt() / 10f) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "自然滚动",
+                    subtitle = if (isConnected) "内容跟随手指方向滚动（同步至电脑）" else "连接电脑后可同步此设置",
+                    checked = hostPrefs.naturalScroll,
+                    enabled = isConnected,
+                    onChecked = { v -> onUpdateHostPrefs(v, null, null, null, null) },
+                )
+            }
+
+            SettingsCard("手势与按键") {
+                SwitchRow(
+                    title = "轻点点击",
+                    subtitle = "单指轻点左键，双指轻点右键，快速连点支持双击/三击",
+                    checked = prefs.tapToClick,
+                    onChecked = { v -> onUpdatePrefs { it.copy(tapToClick = v) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "轻点两下拖移",
+                    subtitle = "快速轻点第二下并按住滑动即可拖拽（MacBook 同款）",
+                    checked = prefs.tapAndDrag,
+                    onChecked = { v -> onUpdatePrefs { it.copy(tapAndDrag = v) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "长按拖拽",
+                    subtitle = "单指按住片刻后拖动窗口或选区",
+                    checked = prefs.longPressDrag,
+                    onChecked = { v -> onUpdatePrefs { it.copy(longPressDrag = v) } },
+                )
+                if (prefs.longPressDrag) {
+                    SettingsDivider()
+                    SliderRow(
+                        title = "长按触发时间",
+                        valueLabel = "${prefs.longPressMs} ms",
+                        value = prefs.longPressMs.toFloat(),
+                        range = 250f..750f,
+                        onChange = { v ->
+                            val snapped = ((v / 25f).roundToInt() * 25).coerceIn(250, 750)
+                            onUpdatePrefs { it.copy(longPressMs = snapped) }
+                        },
+                    )
+                }
+                SettingsDivider()
+                SwitchRow(
+                    title = "显示底部左右键条",
+                    subtitle = "在触控板下方增加一条紧凑的左右键按压条",
+                    checked = prefs.showClickBar,
+                    onChecked = { v -> onUpdatePrefs { it.copy(showClickBar = v) } },
+                )
+            }
+
+            SettingsCard("三指手势（同步至电脑）") {
+                GestureDropdownRow("三指上滑", hostPrefs.g3Up, isConnected) {
+                    onUpdateHostPrefs(null, it, null, null, null)
+                }
+                SettingsDivider()
+                GestureDropdownRow("三指下滑", hostPrefs.g3Down, isConnected) {
+                    onUpdateHostPrefs(null, null, it, null, null)
+                }
+                SettingsDivider()
+                GestureDropdownRow("三指左滑", hostPrefs.g3Left, isConnected) {
+                    onUpdateHostPrefs(null, null, null, it, null)
+                }
+                SettingsDivider()
+                GestureDropdownRow("三指右滑", hostPrefs.g3Right, isConnected) {
+                    onUpdateHostPrefs(null, null, null, null, it)
+                }
+            }
+
+            SettingsCard("体验与外观") {
+                ThemeSelectorRow(
+                    selected = prefs.themeMode,
+                    onSelect = { m -> onUpdatePrefs { it.copy(themeMode = m) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "震动触觉反馈",
+                    subtitle = "点击、拖拽激活与三指手势时给出细腻轻震",
+                    checked = prefs.hapticsEnabled,
+                    onChecked = { v -> onUpdatePrefs { it.copy(hapticsEnabled = v) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "连接时保持屏幕常亮",
+                    subtitle = "防止作为触控板使用时手机自动锁屏断连",
+                    checked = prefs.keepScreenOn,
+                    onChecked = { v -> onUpdatePrefs { it.copy(keepScreenOn = v) } },
+                )
+            }
+
+            Text(
+                text = "Palm v${BuildConfig.VERSION_NAME} · Protocol v2",
+                fontSize = 12.sp,
+                color = p.textMuted,
+                modifier = Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .padding(vertical = 8.dp),
+            )
+            Spacer(Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun SettingsCard(
+    title: String,
+    content: @Composable ColumnScope.() -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+            text = title,
+            fontSize = 12.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = p.textSecondary,
+            modifier = Modifier.padding(start = 4.dp),
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(18.dp))
+                .background(p.surface)
+                .border(1.dp, p.hairline, RoundedCornerShape(18.dp))
+                .padding(horizontal = 16.dp, vertical = 6.dp),
+            content = content,
+        )
+    }
+}
+
+@Composable
+private fun SettingsDivider() {
+    HorizontalDivider(color = LocalPalmPalette.current.hairline, thickness = 1.dp)
+}
+
+@Composable
+private fun SwitchRow(
+    title: String,
+    subtitle: String? = null,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onChecked: (Boolean) -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text(
+                title,
+                fontSize = 15.sp,
+                color = if (enabled) p.textPrimary else p.textMuted,
+                fontWeight = FontWeight.Medium,
+            )
+            if (subtitle != null) {
+                Text(subtitle, fontSize = 12.sp, color = p.textSecondary)
+            }
+        }
+        Switch(checked = checked, onCheckedChange = onChecked, enabled = enabled)
+    }
+}
+
+@Composable
+private fun SliderRow(
+    title: String,
+    valueLabel: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    onChange: (Float) -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    Column(modifier = Modifier.padding(top = 10.dp, bottom = 4.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(title, fontSize = 15.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+            Text(valueLabel, fontSize = 13.sp, color = p.accent, fontWeight = FontWeight.SemiBold)
+        }
+        Slider(
+            value = value,
+            onValueChange = onChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(
+                thumbColor = p.accent,
+                activeTrackColor = p.accent,
+                inactiveTrackColor = p.surfaceElevated,
+            ),
+        )
+    }
+}
+
+@Composable
+private fun GestureDropdownRow(
+    title: String,
+    currentValue: String,
+    enabled: Boolean,
+    onSelect: (String) -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    var expanded by remember { mutableStateOf(false) }
+    val currentLabel = GESTURE_OPTIONS.firstOrNull { it.first == currentValue }?.second ?: "无动作"
+
+    Box {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(enabled = enabled) { expanded = true }
+                .padding(vertical = 13.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(title, fontSize = 15.sp, color = if (enabled) p.textPrimary else p.textMuted, fontWeight = FontWeight.Medium)
+            Text(currentLabel, fontSize = 13.5.sp, color = if (enabled) p.accent else p.textMuted)
+        }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            GESTURE_OPTIONS.forEach { (id, label) ->
+                DropdownMenuItem(
+                    text = { Text(label) },
+                    onClick = {
+                        expanded = false
+                        onSelect(id)
+                    },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemeSelectorRow(
+    selected: ThemeMode,
+    onSelect: (ThemeMode) -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("外观主题", fontSize = 15.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(
+                ThemeMode.SYSTEM to "跟随系统",
+                ThemeMode.DARK to "深色",
+                ThemeMode.LIGHT to "浅色",
+            ).forEach { (mode, label) ->
+                val isSelected = selected == mode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isSelected) p.accentSoft else p.surfaceElevated)
+                        .border(
+                            width = 1.dp,
+                            color = if (isSelected) p.accent else p.hairline,
+                            shape = RoundedCornerShape(10.dp),
+                        )
+                        .clickable { onSelect(mode) }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        fontSize = 13.sp,
+                        color = if (isSelected) p.accent else p.textSecondary,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                }
+            }
+        }
+    }
+}

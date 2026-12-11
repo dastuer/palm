@@ -28,14 +28,14 @@
 
     <main id="touchpad">
       <div id="hint">
-        <span>单指点按</span><span>双指滚动</span><span>长按拖拽</span><span>双指点按=右键</span><span>三指切桌面</span>
+        <span>点按=左键</span><span>双指滚动</span><span>长按拖拽</span><span>双指点按=右键</span><span>三指切桌面</span>
       </div>
     </main>
 
     <section id="keys" class="panel hidden">
       <div class="row media-row">
         <button data-media="prev">⏮</button>
-        <button data-media="play">▶/⏸</button>
+        <button data-media="play">⏯</button>
         <button data-media="next">⏭</button>
         <button data-media="voldown">🔉−</button>
         <button data-media="mute">🔇</button>
@@ -52,6 +52,8 @@
       <div class="row f-row">
         <button data-key="f1">F1</button><button data-key="f2">F2</button><button data-key="f3">F3</button>
         <button data-key="f4">F4</button><button data-key="f5">F5</button><button data-key="f6">F6</button>
+      </div>
+      <div class="row f-row">
         <button data-key="f7">F7</button><button data-key="f8">F8</button><button data-key="f9">F9</button>
         <button data-key="f10">F10</button><button data-key="f11">F11</button><button data-key="f12">F12</button>
       </div>
@@ -61,12 +63,12 @@
         <button data-char="u">u</button><button data-char="i">i</button><button data-char="o">o</button>
         <button data-char="p">p</button>
       </div>
-      <div class="row letters">
+      <div class="row letters inset">
         <button data-char="a">a</button><button data-char="s">s</button><button data-char="d">d</button>
         <button data-char="f">f</button><button data-char="g">g</button><button data-char="h">h</button>
         <button data-char="j">j</button><button data-char="k">k</button><button data-char="l">l</button>
       </div>
-      <div class="row letters">
+      <div class="row letters inset">
         <button data-char="z">z</button><button data-char="x">x</button><button data-char="c">c</button>
         <button data-char="v">v</button><button data-char="b">b</button><button data-char="n">n</button>
         <button data-char="m">m</button>
@@ -94,30 +96,40 @@
         <select id="i-g3lr"><option value="space_left_right">左/右切桌面</option><option value="mission_control">调度中心</option><option value="none">无</option></select></label></div>
       <div class="ctl"><label>外观
         <select id="i-theme"><option value="auto">自动</option><option value="dark">深色</option><option value="light">浅色</option></select></label></div>
+      <button id="pair-open" class="primary">配对电脑</button>
+      <button id="disconnect" class="wide">断开连接（保留配对）</button>
       <button id="unpair" class="danger">解除配对（需在电脑端重新扫码）</button>
       <p class="tip">建议手机与电脑连接同一 5GHz WiFi，延迟更低。</p>
     </section>
 
     <div id="paircard" class="overlay hidden">
-      <div class="card">
-        <h2>🐾 Palm 配对</h2>
-        <div id="pair-body">
-          <p>在<b>电脑端</b>运行 <code>palm</code>，用手机相机扫终端里的二维码即可。</p>
-          <p class="sub">或粘贴电脑端显示的完整链接（含 #/t=…）：</p>
-          <input id="pair-url" type="url" placeholder="http://192.168.x.x:8787/#/t=…">
-          <button id="pair-go">连接</button>
+      <div class="card sheet">
+        <div class="grabber"></div>
+        <div class="card-head">
+          <h2><span class="logo">🐾</span>连接电脑</h2>
+          <p class="sub">在<b>电脑端</b>运行 <code>palm</code>，用手机相机扫终端里的二维码即可。</p>
         </div>
-        <p id="pair-status" class="sub"></p>
-        <button id="pair-close" class="ghost">关闭</button>
+        <div id="pair-body">
+          <div class="divider"><span>在电脑端复制配对链接，粘贴到这里</span></div>
+          <label class="field-label">配对链接</label>
+          <input id="pair-url" type="url" placeholder="http://192.168.x.x:8787/#/t=…">
+          <button id="pair-go" class="primary wide">连接</button>
+        </div>
+        <p id="pair-status" class="sub status"></p>
+        <button id="pair-close" class="ghost wide">稍后再说</button>
       </div>
     </div>
 
     <div id="pinentry" class="overlay hidden">
-      <div class="card">
-        <h2>输入配对 PIN</h2>
-        <p class="sub">电脑端 palm.toml [pairing] pin</p>
-        <input id="pin-input" type="text" inputmode="numeric" maxlength="4" placeholder="4 位 PIN">
-        <button id="pin-go">确认</button>
+      <div class="card sheet">
+        <div class="grabber"></div>
+        <div class="card-head">
+          <h2>配对确认</h2>
+          <p class="sub">电脑端开启了 PIN 二次确认，请输入 <code>palm.toml</code> 里 <code>[pairing] pin</code> 的值。</p>
+        </div>
+        <label class="field-label">4 位 PIN</label>
+        <input id="pin-input" type="text" inputmode="numeric" maxlength="4" placeholder="••••">
+        <button id="pin-go" class="primary wide">确认</button>
       </div>
     </div>
 
