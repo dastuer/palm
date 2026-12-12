@@ -1,72 +1,160 @@
 import SwiftUI
 
+private struct HeaderHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct MiddleHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct FooterHeightKey: PreferenceKey {
+    static var defaultValue: CGFloat = 0
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        value = max(value, nextValue())
+    }
+}
+
+private struct HeightReader<Key: PreferenceKey>: View where Key.Value == CGFloat {
+    var body: some View {
+        GeometryReader { geo in
+            Color.clear.preference(key: Key.self, value: geo.size.height)
+        }
+    }
+}
+
 struct PopoverView: View {
+    static let width: CGFloat = 344
+
     @ObservedObject var model: ServerModel
-    @Environment(\.openWindow) private var openWindow
+    @ObservedObject var layoutState: PopoverLayoutState
+    var onOpenSettings: () -> Void
+    var onHeightChange: (CGFloat) -> Void
+
     @State private var showQR: Bool = false
     @State private var armedRevokeId: String?
+    @State private var headerHeight: CGFloat = 0
+    @State private var middleHeight: CGFloat = 0
+    @State private var footerHeight: CGFloat = 0
+
+    private var availableMiddleHeight: CGFloat {
+        max(120, layoutState.maxHeight - headerHeight - footerHeight)
+    }
+
+    private var needsScroll: Bool {
+        middleHeight > availableMiddleHeight + 0.5
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            headerSection
-                .padding(.horizontal, 16)
-                .padding(.top, 14)
-                .padding(.bottom, 12)
+            VStack(spacing: 0) {
+                headerSection
+                    .padding(.horizontal, 16)
+                    .padding(.top, 14)
+                    .padding(.bottom, 12)
 
-            Divider().opacity(0.6)
-
-            // Direct VStack (no collapsing outer ScrollView) so MenuBarExtra(.window)
-            // computes exact natural height and never clips the middle cards to 0pt.
-            VStack(spacing: 12) {
-                if let err = model.lastError {
-                    errorBanner(err)
-                }
-
-                if let snap = model.snapshot {
-                    if !snap.trusted {
-                        accessibilityBanner
-                    }
-
-                    ForEach(snap.pending_pairs) { req in
-                        pairApprovalCard(req)
-                    }
-
-                    if let active = snap.active {
-                        activeSessionCard(active, paused: snap.paused)
-                    }
-
-                    qrPairingCard(snap)
-
-                    pairedDevicesCard(snap.devices)
-                } else if model.isStarting {
-                    HStack(spacing: 8) {
-                        ProgressView().controlSize(.small)
-                        Text("正在启动 Palm 服务…")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
-                }
+                Divider().opacity(0.6)
             }
-            .padding(14)
+            .background(HeightReader<HeaderHeightKey>())
 
-            Divider().opacity(0.6)
+            // Measure middleSection inside a ScrollView so it always receives an
+            // unconstrained vertical proposal (exact natural height, zero clipping).
+            // Scrolling stays disabled unless natural height exceeds screen maxHeight.
+            ScrollView(.vertical, showsIndicators: needsScroll) {
+                middleSection
+                    .frame(maxWidth: .infinity, alignment: .top)
+                    .background(HeightReader<MiddleHeightKey>())
+            }
+            .scrollDisabled(!needsScroll)
+            .frame(maxHeight: .infinity)
 
-            footerSection
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+            VStack(spacing: 0) {
+                Divider().opacity(0.6)
+
+                footerSection
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+            }
+            .background(HeightReader<FooterHeightKey>())
         }
-        .frame(width: 344)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(width: Self.width)
+        .onPreferenceChange(HeaderHeightKey.self) { h in
+            if abs(h - headerHeight) > 0.5 {
+                headerHeight = h
+                reportHeightIfReady()
+            }
+        }
+        .onPreferenceChange(MiddleHeightKey.self) { h in
+            if abs(h - middleHeight) > 0.5 {
+                middleHeight = h
+                reportHeightIfReady()
+            }
+        }
+        .onPreferenceChange(FooterHeightKey.self) { h in
+            if abs(h - footerHeight) > 0.5 {
+                footerHeight = h
+                reportHeightIfReady()
+            }
+        }
+        .onChange(of: layoutState.maxHeight) { _ in
+            reportHeightIfReady()
+        }
         .onAppear {
             if let snap = model.snapshot, snap.devices.isEmpty {
                 showQR = true
             }
+            reportHeightIfReady()
         }
         .onChange(of: model.snapshot?.devices.isEmpty) { isEmpty in
             if isEmpty == true { showQR = true }
         }
+    }
+
+    private func reportHeightIfReady() {
+        guard headerHeight > 0, middleHeight > 0, footerHeight > 0 else { return }
+        onHeightChange(headerHeight + middleHeight + footerHeight)
+    }
+
+    private var middleSection: some View {
+        VStack(spacing: 12) {
+            if let err = model.lastError {
+                errorBanner(err)
+            }
+
+            if let snap = model.snapshot {
+                if !snap.trusted {
+                    accessibilityBanner
+                }
+
+                ForEach(snap.pending_pairs) { req in
+                    pairApprovalCard(req)
+                }
+
+                if let active = snap.active {
+                    activeSessionCard(active, paused: snap.paused)
+                }
+
+                qrPairingCard(snap)
+
+                pairedDevicesCard(snap.devices)
+            } else if model.isStarting {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("正在启动 Palm 服务…")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 24)
+            }
+        }
+        .padding(14)
     }
 
     // MARK: - Header
@@ -289,9 +377,7 @@ struct PopoverView: View {
     private func qrPairingCard(_ snap: AdminSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Button {
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showQR.toggle()
-                }
+                showQR.toggle()
             } label: {
                 HStack {
                     Label("连接新手机", systemImage: "qrcode")
@@ -300,9 +386,11 @@ struct PopoverView: View {
                     Text(showQR ? "收起" : "展开二维码")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Image(systemName: showQR ? "chevron.up" : "chevron.down")
+                    Image(systemName: "chevron.down")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                        .rotationEffect(.degrees(showQR ? 180 : 0))
+                        .animation(.easeInOut(duration: 0.18), value: showQR)
                 }
                 .contentShape(Rectangle())
             }
@@ -457,8 +545,7 @@ struct PopoverView: View {
     private var footerSection: some View {
         HStack {
             Button {
-                NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: "settings")
+                onOpenSettings()
             } label: {
                 Label("偏好设置…", systemImage: "gearshape")
                     .font(.system(size: 12.5))
