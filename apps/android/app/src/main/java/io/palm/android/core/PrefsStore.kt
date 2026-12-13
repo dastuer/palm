@@ -10,6 +10,19 @@ import java.util.UUID
 
 enum class ThemeMode { SYSTEM, DARK, LIGHT }
 
+enum class UpdateChannel(val id: String, val label: String, val subtitle: String) {
+    STABLE("stable", "稳定版", "仅推送正式发布的稳定版本（推荐）"),
+    BETA("beta", "预览版", "包含最新 Beta / RC 预发布版本与正式版"),
+    ;
+
+    companion object {
+        fun parse(raw: String?): UpdateChannel = when (raw?.trim()?.lowercase()) {
+            "beta", "preview", "prerelease", "pre", "nightly" -> BETA
+            else -> STABLE
+        }
+    }
+}
+
 data class PairedHost(
     val serverId: String,
     val name: String,
@@ -34,6 +47,11 @@ data class AppPrefs(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val imeLiveMode: Boolean = true,
     val onboardingDismissed: Boolean = false,
+    val updateChannel: UpdateChannel = UpdateChannel.STABLE,
+    val autoCheckUpdates: Boolean = true,
+    val updateSource: String = "",
+    val ignoredUpdateVersion: String = "",
+    val lastUpdateCheckMs: Long = 0L,
 )
 
 /**
@@ -73,6 +91,11 @@ class PrefsStore(context: Context) {
             .putString("theme", next.themeMode.name)
             .putBoolean("ime_live", next.imeLiveMode)
             .putBoolean("onboarded", next.onboardingDismissed)
+            .putString("update_channel", next.updateChannel.id)
+            .putBoolean("auto_check_updates", next.autoCheckUpdates)
+            .putString("update_source", next.updateSource)
+            .putString("ignored_update_ver", next.ignoredUpdateVersion)
+            .putLong("last_update_check_ms", next.lastUpdateCheckMs)
             .apply()
     }
 
@@ -131,6 +154,11 @@ class PrefsStore(context: Context) {
             .getOrDefault(ThemeMode.SYSTEM),
         imeLiveMode = sp.getBoolean("ime_live", true),
         onboardingDismissed = sp.getBoolean("onboarded", false),
+        updateChannel = UpdateChannel.parse(sp.getString("update_channel", "stable")),
+        autoCheckUpdates = sp.getBoolean("auto_check_updates", true),
+        updateSource = sp.getString("update_source", "") ?: "",
+        ignoredUpdateVersion = sp.getString("ignored_update_ver", "") ?: "",
+        lastUpdateCheckMs = sp.getLong("last_update_check_ms", 0L),
     )
 
     private fun loadHosts(): List<PairedHost> {

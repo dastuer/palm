@@ -1,5 +1,6 @@
 import AppKit
 import ApplicationServices
+import Combine
 import CoreImage.CIFilterBuiltins
 import Foundation
 import ServiceManagement
@@ -15,10 +16,14 @@ final class ServerModel: ObservableObject {
     @Published var launchAtLogin: Bool = false
     @Published var copiedToast: Bool = false
 
+    let updater = UpdateManager()
+
     private let socketPath: String
     private let client: UdsClient
     private var serverProcess: Process?
     private var sseTask: Task<Void, Never>?
+    private var updaterSub: AnyCancellable?
+    private var syncedHostUpdatePrefs = false
     private var lastPendingIds: Set<String> = []
     private var shuttingDown = false
 
@@ -29,6 +34,10 @@ final class ServerModel: ObservableObject {
         self.socketPath = appSupport.appendingPathComponent("palm.sock").path
         self.client = UdsClient(socketPath: socketPath)
         self.launchAtLogin = SMAppService.mainApp.status == .enabled
+
+        self.updaterSub = updater.objectWillChange.sink { [weak self] _ in
+            self?.objectWillChange.send()
+        }
 
         NotificationCenter.default.addObserver(
             forName: NSApplication.willTerminateNotification,
@@ -156,6 +165,34 @@ final class ServerModel: ObservableObject {
             customPairUri = nil
         }
         snapshot = snap
+
+        if !syncedHostUpdatePrefs {
+            syncedHostUpdatePrefs = true
+            updater.syncFromHost(
+                channel: snap.update_channel,
+                autoCheck: snap.auto_check_updates,
+                source: snap.update_source
+            )
+            updater.checkOnStartupIfDue(currentVersion: snap.version)
+        }
+    }
+
+    var currentVersion: String {
+        snapshot?.version ?? updater.bundleVersion
+    }
+
+    func checkForUpdates(manual: Bool = true) {
+        updater.checkForUpdates(currentVersion: currentVersion, manual: manual)
+    }
+
+    func updateChannelSettings(channel: UpdateChannel, autoCheck: Bool, source: String) {
+        let trimmed = source.trimmingCharacters(in: .whitespacesAndNewlines)
+        updater.updatePreferences(channel: channel, autoCheck: autoCheck, source: trimmed)
+        updateConfig([
+            "update_channel": channel.rawValue,
+            "auto_check_updates": autoCheck,
+            "update_source": trimmed,
+        ])
     }
 
     // MARK: - Actions

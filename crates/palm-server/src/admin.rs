@@ -20,6 +20,7 @@ use serde::Deserialize;
 
 use crate::hub::Hub;
 use crate::network::{pair_uri, primary_lan_ip, render_qr_svg};
+use crate::update::{check_for_updates, UpdateChannel};
 
 #[derive(Deserialize)]
 struct StatusQuery {
@@ -41,6 +42,9 @@ struct ConfigPatch {
     server_name: Option<String>,
     port: Option<u16>,
     clipboard_enabled: Option<bool>,
+    update_channel: Option<String>,
+    auto_check_updates: Option<bool>,
+    update_source: Option<String>,
     natural_scroll: Option<bool>,
     g3_up: Option<String>,
     g3_down: Option<String>,
@@ -168,6 +172,18 @@ async fn update_config(State(hub): State<Arc<Hub>>, Json(patch): Json<ConfigPatc
         if let Some(v) = patch.clipboard_enabled {
             cfg.server.clipboard_enabled = v;
         }
+        if let Some(ch) = patch.update_channel {
+            cfg.server.update_channel = UpdateChannel::parse(&ch).as_str().to_string();
+        }
+        if let Some(v) = patch.auto_check_updates {
+            cfg.server.auto_check_updates = v;
+        }
+        if let Some(src) = patch.update_source {
+            let trimmed = src.trim();
+            if trimmed.len() <= 512 {
+                cfg.server.update_source = trimmed.to_string();
+            }
+        }
         if let Some(v) = patch.natural_scroll {
             cfg.prefs.natural_scroll = v;
         }
@@ -210,6 +226,32 @@ async fn request_trust(State(hub): State<Arc<Hub>>) -> Response {
     Json(serde_json::json!({ "trusted": trusted })).into_response()
 }
 
+#[derive(Deserialize)]
+struct UpdateCheckQuery {
+    channel: Option<String>,
+    source: Option<String>,
+}
+
+async fn admin_check_update(
+    State(hub): State<Arc<Hub>>,
+    Query(q): Query<UpdateCheckQuery>,
+) -> Response {
+    let (cfg_channel, cfg_source) = {
+        let cfg = hub.cfg.read().unwrap();
+        (cfg.server.update_channel.clone(), cfg.server.update_source.clone())
+    };
+    let channel = UpdateChannel::parse(q.channel.as_deref().unwrap_or(&cfg_channel));
+    let source = q.source.unwrap_or(cfg_source);
+    match check_for_updates(hub.version, channel, &source).await {
+        Ok(res) => Json(res).into_response(),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn shutdown(State(hub): State<Arc<Hub>>) -> Response {
     let _ = hub.shutdown_tx.send(());
     Json(serde_json::json!({ "ok": true })).into_response()
@@ -227,6 +269,7 @@ pub fn admin_router(hub: Arc<Hub>) -> Router {
         .route("/admin/devices/{device_id}/revoke", post(revoke_device))
         .route("/admin/config", post(update_config))
         .route("/admin/trust/request", post(request_trust))
+        .route("/admin/update/check", get(admin_check_update))
         .route("/admin/shutdown", post(shutdown))
         .with_state(hub)
 }

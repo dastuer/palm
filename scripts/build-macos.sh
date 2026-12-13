@@ -121,8 +121,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key>                   <string>Palm</string>
   <key>CFBundleDisplayName</key>            <string>Palm</string>
   <key>CFBundleIdentifier</key>             <string>io.palm.macos</string>
-  <key>CFBundleVersion</key>                <string>4</string>
-  <key>CFBundleShortVersionString</key>     <string>2.1.0</string>
+  <key>CFBundleVersion</key>                <string>5</string>
+  <key>CFBundleShortVersionString</key>     <string>2.1.1</string>
   <key>CFBundleExecutable</key>             <string>Palm</string>
   <key>CFBundlePackageType</key>            <string>APPL</string>
   <key>CFBundleIconFile</key>               <string>AppIcon</string>

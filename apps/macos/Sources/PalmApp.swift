@@ -210,9 +210,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             let controller = NSHostingController(rootView: SettingsView(model: model))
             let win = NSWindow(contentViewController: controller)
             win.title = "Palm 偏好设置"
-            win.styleMask = [.titled, .closable, .miniaturizable]
+            win.styleMask = [.titled, .closable, .miniaturizable, .resizable]
             win.isReleasedWhenClosed = false
-            win.setContentSize(NSSize(width: 460, height: 540))
+            win.minSize = NSSize(width: 460, height: 540)
+            win.setContentSize(NSSize(width: 480, height: 640))
             win.center()
             settingsWindow = win
         }

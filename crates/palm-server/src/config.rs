@@ -16,6 +16,9 @@ pub struct ServerCfg {
     pub name: String,
     pub port: u16,
     pub clipboard_enabled: bool,
+    pub update_channel: String,
+    pub auto_check_updates: bool,
+    pub update_source: String,
 }
 
 impl Default for ServerCfg {
@@ -25,6 +28,9 @@ impl Default for ServerCfg {
             name: detect_computer_name(),
             port: 8787,
             clipboard_enabled: true,
+            update_channel: "stable".into(),
+            auto_check_updates: true,
+            update_source: String::new(),
         }
     }
 }

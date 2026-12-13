@@ -11,6 +11,9 @@ struct SettingsView: View {
     @State private var g3Down: String = "app_expose"
     @State private var g3Left: String = "space_left"
     @State private var g3Right: String = "space_right"
+    @State private var updateChannel: UpdateChannel = .stable
+    @State private var autoCheckUpdates: Bool = true
+    @State private var updateSource: String = ""
     @State private var savedHint: String?
     @State private var loaded = false
 
@@ -78,6 +81,47 @@ struct SettingsView: View {
                 gesturePicker("三指右滑", selection: $g3Right)
             }
 
+            Section("软件更新") {
+                Picker("更新渠道", selection: $updateChannel) {
+                    ForEach(UpdateChannel.allCases) { ch in
+                        Text(ch.label).tag(ch)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: updateChannel) { next in
+                    if loaded {
+                        model.updateChannelSettings(
+                            channel: next,
+                            autoCheck: autoCheckUpdates,
+                            source: updateSource
+                        )
+                    }
+                }
+
+                Text(updateChannel.description)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
+                Toggle("启动时自动检查更新", isOn: $autoCheckUpdates)
+                    .onChange(of: autoCheckUpdates) { next in
+                        if loaded {
+                            model.updateChannelSettings(
+                                channel: updateChannel,
+                                autoCheck: next,
+                                source: updateSource
+                            )
+                        }
+                    }
+
+                TextField(
+                    "自定义更新源",
+                    text: $updateSource,
+                    prompt: Text("留空用 GitHub 官方（支持镜像前缀或清单 JSON）")
+                )
+
+                updateStatusRow
+            }
+
             Section {
                 HStack {
                     if let hint = savedHint {
@@ -98,11 +142,168 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(width: 460, height: 540)
+        .frame(minWidth: 460, minHeight: 540)
         .onAppear { syncFromSnapshot() }
         .onChange(of: model.snapshot) { _ in
             if !loaded { syncFromSnapshot() }
         }
+    }
+
+    @ViewBuilder
+    private var updateStatusRow: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("当前版本 v\(model.currentVersion)")
+                        .font(.system(size: 13, weight: .medium))
+                    Text(updateSummaryText)
+                        .font(.caption)
+                        .foregroundStyle(updateSummaryColor)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer()
+                if case .checking = model.updater.state {
+                    ProgressView()
+                        .controlSize(.small)
+                } else {
+                    Button("检查更新") {
+                        model.updateChannelSettings(
+                            channel: updateChannel,
+                            autoCheck: autoCheckUpdates,
+                            source: updateSource
+                        )
+                        model.checkForUpdates(manual: true)
+                    }
+                    .controlSize(.small)
+                }
+            }
+
+            switch model.updater.state {
+            case .available(let info):
+                releaseDetailCard(info: info, progress: nil, downloadedURL: nil)
+            case .downloading(let info, let progress):
+                releaseDetailCard(info: info, progress: progress, downloadedURL: nil)
+            case .downloaded(let info, let fileURL):
+                releaseDetailCard(info: info, progress: nil, downloadedURL: fileURL)
+            default:
+                EmptyView()
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var updateSummaryText: String {
+        switch model.updater.state {
+        case .idle:
+            return "渠道：\(updateChannel.label) · 源：\(updateSource.trimmingCharacters(in: .whitespaces).isEmpty ? "GitHub 官方" : "自定义")"
+        case .checking:
+            return "正在检查 \(updateChannel.label) 渠道更新…"
+        case .upToDate(let latest, _):
+            if latest == model.currentVersion {
+                return "已是最新版本（\(updateChannel.label)渠道）"
+            }
+            return "已是最新（\(updateChannel.label)渠道最新 v\(latest)）"
+        case .available(let info):
+            return "发现新版本 v\(info.version)\(info.prerelease ? "（预览版）" : "")"
+        case .downloading(let info, let progress):
+            return "正在下载 v\(info.version)（\(Int(progress * 100))%）"
+        case .downloaded(let info, _):
+            return "v\(info.version) 安装包已下载至「下载」目录"
+        case .failed(let msg):
+            return msg
+        }
+    }
+
+    private var updateSummaryColor: Color {
+        switch model.updater.state {
+        case .available, .downloading: return .blue
+        case .downloaded, .upToDate: return .green
+        case .failed: return .red
+        default: return .secondary
+        }
+    }
+
+    private func releaseDetailCard(info: ReleaseInfo, progress: Double?, downloadedURL: URL?) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text("Palm v\(info.version)")
+                    .font(.system(size: 12.5, weight: .semibold))
+                if info.prerelease {
+                    Text("预览版")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.blue)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1)
+                        .background(Color.blue.opacity(0.14), in: Capsule())
+                }
+                Spacer()
+                if let size = info.assetSize, size > 0 {
+                    Text(ByteCountFormatter.string(fromByteCount: size, countStyle: .file))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if !info.notes.isEmpty {
+                ScrollView(.vertical) {
+                    Text(info.notes)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                }
+                .frame(maxHeight: 96)
+                .padding(8)
+                .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+
+            if let progress {
+                HStack(spacing: 8) {
+                    ProgressView(value: progress)
+                    Button("取消") {
+                        model.updater.cancelDownload()
+                    }
+                    .controlSize(.small)
+                }
+            } else if let downloadedURL {
+                HStack(spacing: 8) {
+                    Button("打开安装包") {
+                        model.updater.openDownloadedFile(downloadedURL)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button("在访达中显示") {
+                        model.updater.revealDownloadedFile(downloadedURL)
+                    }
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button("发布页") {
+                        model.updater.openReleasePage(info)
+                    }
+                    .buttonStyle(.link)
+                    .controlSize(.small)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    if info.downloadURL != nil {
+                        Button("下载安装包") {
+                            model.updater.downloadUpdate(info)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
+                    Button("打开发布页") {
+                        model.updater.openReleasePage(info)
+                    }
+                    .controlSize(.small)
+                }
+            }
+        }
+        .padding(10)
+        .background(Color.blue.opacity(0.06), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
     private func gesturePicker(_ title: String, selection: Binding<String>) -> some View {
@@ -114,6 +315,9 @@ struct SettingsView: View {
     }
 
     private func syncFromSnapshot() {
+        updateChannel = model.updater.channel
+        autoCheckUpdates = model.updater.autoCheckEnabled
+        updateSource = model.updater.customSource
         guard let snap = model.snapshot else { return }
         loaded = true
         serverName = snap.server_name
@@ -124,12 +328,24 @@ struct SettingsView: View {
         g3Down = snap.prefs.g3_down
         g3Left = snap.prefs.g3_left
         g3Right = snap.prefs.g3_right
+        updateChannel = UpdateChannel.parse(snap.update_channel)
+        autoCheckUpdates = snap.auto_check_updates
+        updateSource = snap.update_source
     }
 
     private func save() {
+        let trimmedSource = updateSource.trimmingCharacters(in: .whitespacesAndNewlines)
+        model.updater.updatePreferences(
+            channel: updateChannel,
+            autoCheck: autoCheckUpdates,
+            source: trimmedSource
+        )
         var patch: [String: Any] = [
             "server_name": serverName.trimmingCharacters(in: .whitespacesAndNewlines),
             "clipboard_enabled": clipboardEnabled,
+            "update_channel": updateChannel.rawValue,
+            "auto_check_updates": autoCheckUpdates,
+            "update_source": trimmedSource,
             "natural_scroll": naturalScroll,
             "g3_up": g3Up,
             "g3_down": g3Down,

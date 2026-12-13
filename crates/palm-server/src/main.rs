@@ -10,6 +10,7 @@ mod hub;
 mod network;
 mod security;
 mod udp;
+mod update;
 mod ws;
 #[cfg(test)]
 mod tests;
@@ -26,6 +27,7 @@ use crate::config::default_socket_path;
 use crate::config::{default_config_path, Config};
 use crate::hub::Hub;
 use crate::network::{pair_uri, primary_lan_ip, print_terminal_qr, MdnsHandle};
+use crate::update::{check_for_updates, format_terminal_report, UpdateChannel, UpdateCheckResult};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -33,6 +35,9 @@ struct Args {
     port: Option<u16>,
     no_mdns: bool,
     headless: bool,
+    check_update: bool,
+    channel: Option<String>,
+    update_source: Option<String>,
     config: Option<PathBuf>,
     socket: Option<PathBuf>,
 }
@@ -42,6 +47,9 @@ fn parse_args() -> Args {
         port: None,
         no_mdns: false,
         headless: false,
+        check_update: false,
+        channel: None,
+        update_source: None,
         config: None,
         socket: None,
     };
@@ -51,6 +59,9 @@ fn parse_args() -> Args {
             "-p" | "--port" => args.port = it.next().and_then(|v| v.parse().ok()),
             "--no-mdns" => args.no_mdns = true,
             "--headless" => args.headless = true,
+            "--check-update" => args.check_update = true,
+            "--channel" => args.channel = it.next(),
+            "--update-source" => args.update_source = it.next(),
             "--config" => args.config = it.next().map(PathBuf::from),
             "--socket" => args.socket = it.next().map(PathBuf::from),
             "-h" | "--help" => {
@@ -58,12 +69,15 @@ fn parse_args() -> Args {
                     "palm-server {VERSION} (Protocol v{})\n\n\
                      Usage: palm-server [OPTIONS]\n\n\
                      Options:\n  \
-                     -p, --port N       LAN HTTP/WS port (default: config or 8787)\n  \
-                     --no-mdns          Disable _palm._tcp mDNS broadcast\n  \
-                     --headless         Suppress terminal QR banner (for macOS MenuBar host)\n  \
-                     --config PATH      Config file path\n  \
-                     --socket PATH      Local admin Unix socket path\n  \
-                     -V, --version      Print version",
+                     -p, --port N           LAN HTTP/WS port (default: config or 8787)\n  \
+                     --no-mdns              Disable _palm._tcp mDNS broadcast\n  \
+                     --headless             Suppress terminal QR banner (for macOS MenuBar host)\n  \
+                     --check-update         Check for updates once and exit\n  \
+                     --channel stable|beta  Override update channel (stable or beta)\n  \
+                     --update-source URL    Custom manifest JSON URL or GitHub mirror prefix\n  \
+                     --config PATH          Config file path\n  \
+                     --socket PATH          Local admin Unix socket path\n  \
+                     -V, --version          Print version",
                     palm_protocol::PROTOCOL_VERSION
                 );
                 std::process::exit(0);
@@ -97,7 +111,28 @@ async fn main() -> anyhow::Result<()> {
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
     #[cfg(not(unix))]
     let _ = &args.socket;
-    let cfg = Config::load_or_create(&cfg_path)?;
+    let mut cfg = Config::load_or_create(&cfg_path)?;
+    if let Some(ch) = args.channel.as_deref() {
+        cfg.server.update_channel = UpdateChannel::parse(ch).as_str().to_string();
+    }
+    if let Some(src) = args.update_source.as_deref() {
+        cfg.server.update_source = src.trim().to_string();
+    }
+
+    if args.check_update {
+        let ch = UpdateChannel::parse(&cfg.server.update_channel);
+        match check_for_updates(VERSION, ch, &cfg.server.update_source).await {
+            Ok(res) => {
+                println!("{}", format_terminal_report(&res));
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("❌ 检查更新失败: {e}");
+                std::process::exit(1);
+            }
+        }
+    }
+
     let port = args.port.unwrap_or(cfg.server.port);
 
     let backend = palm_input::create_backend();
@@ -144,10 +179,12 @@ async fn main() -> anyhow::Result<()> {
         let ip = primary_lan_ip();
         let token = hub.security.current_or_rotate_token();
         let uri = pair_uri(&ip, port, &token, &cfg.server.id, &cfg.server.name);
+        let ch = UpdateChannel::parse(&cfg.server.update_channel);
         println!("\nPalm Server v{VERSION} (Protocol v{})", palm_protocol::PROTOCOL_VERSION);
         println!("  电脑名称: {} ({})", cfg.server.name, std::env::consts::OS);
         println!("  局域网地址: {ip}:{port}");
         println!("  配置文件: {}", cfg_path.display());
+        println!("  更新渠道: {} ({})", ch.label_zh(), ch.as_str());
         #[cfg(target_os = "macos")]
         println!(
             "  输入权限: {}",
@@ -166,9 +203,20 @@ async fn main() -> anyhow::Result<()> {
         println!("\n使用 Palm App 扫码配对（或打开 App 自动发现后在此终端按 y 确认）：\n");
         print_terminal_qr(&uri);
         println!("  {uri}");
-        println!("  终端指令: y 同意配对 | n 拒绝配对 | qr 刷新二维码\n");
+        println!("  终端指令: y 同意配对 | n 拒绝配对 | qr 刷新二维码 | update 检查更新 | channel stable/beta\n");
 
         spawn_terminal_pair_helper(hub.clone());
+
+        if cfg.server.auto_check_updates {
+            let src = cfg.server.update_source.clone();
+            tokio::spawn(async move {
+                if let Ok(res @ UpdateCheckResult::UpdateAvailable { .. }) =
+                    check_for_updates(VERSION, ch, &src).await
+                {
+                    println!("\n{}\n", format_terminal_report(&res));
+                }
+            });
+        }
     }
 
     // 1) Local owner-only Unix Domain Socket admin server
@@ -336,6 +384,7 @@ fn spawn_terminal_pair_helper(hub: Arc<Hub>) {
         }
     });
 
+    let rt_handle = tokio::runtime::Handle::current();
     let _ = std::thread::Builder::new()
         .name("palm-tty".into())
         .spawn(move || {
@@ -389,8 +438,56 @@ fn spawn_terminal_pair_helper(hub: Arc<Hub>) {
                         println!("  {uri}\n");
                         hub.notify_admin();
                     }
+                    "u" | "update" => {
+                        let (ch, src) = {
+                            let cfg = hub.cfg.read().unwrap();
+                            (
+                                UpdateChannel::parse(&cfg.server.update_channel),
+                                cfg.server.update_source.clone(),
+                            )
+                        };
+                        println!("正在检查更新（渠道：{}）...", ch.label_zh());
+                        rt_handle.spawn(async move {
+                            match check_for_updates(VERSION, ch, &src).await {
+                                Ok(res) => println!("{}\n", format_terminal_report(&res)),
+                                Err(e) => println!("❌ 检查更新失败: {e}\n"),
+                            }
+                        });
+                    }
+                    s if s == "channel" || s.starts_with("channel ") => {
+                        let arg = s.strip_prefix("channel").unwrap_or("").trim();
+                        if arg.is_empty() {
+                            let ch = {
+                                let cfg = hub.cfg.read().unwrap();
+                                UpdateChannel::parse(&cfg.server.update_channel)
+                            };
+                            println!(
+                                "当前更新渠道: {} ({})  用法: channel stable | channel beta",
+                                ch.label_zh(),
+                                ch.as_str()
+                            );
+                        } else if matches!(arg, "stable" | "beta" | "preview") {
+                            let next = UpdateChannel::parse(arg);
+                            let saved = {
+                                let mut cfg = hub.cfg.write().unwrap();
+                                cfg.server.update_channel = next.as_str().to_string();
+                                cfg.save(&hub.cfg_path)
+                            };
+                            hub.notify_admin();
+                            match saved {
+                                Ok(()) => println!(
+                                    "✅ 已切换更新渠道为 {} ({})，输入 update 立即检查更新。",
+                                    next.label_zh(),
+                                    next.as_str()
+                                ),
+                                Err(e) => println!("⚠️  保存配置失败: {e}"),
+                            }
+                        } else {
+                            println!("未知渠道「{arg}」，可选: stable（稳定版）或 beta（预览版）");
+                        }
+                    }
                     _ => {
-                        println!("可用指令: y 同意配对 | n 拒绝配对 | qr 刷新二维码");
+                        println!("可用指令: y 同意配对 | n 拒绝配对 | qr 刷新二维码 | update 检查更新 | channel stable/beta");
                     }
                 }
             }

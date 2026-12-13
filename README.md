@@ -85,7 +85,8 @@ cargo run --release -p palm-server
 
 - **Windows**：解压运行 `palm-server.exe`（控制管理员权限窗口时请右键「以管理员身份运行」；首次运行在防火墙弹窗中允许专用网络访问）。
 - **Linux**：解压运行 `./palm-server`（X11 桌面自动走 XTEST；Wayland 桌面自动走 `/dev/uinput`，需具备 `input` 组权限；剪贴板同步依赖 `wl-clipboard` / `xclip` / `xsel`）。
-- 启动后可直接扫描终端二维码配对，或在手机 App 点击「附近电脑」后在电脑终端按 `y` 回车同意（支持 `y` / `n` / `qr` 指令）。
+- 启动后可直接扫描终端二维码配对，或在手机 App 点击「附近电脑」后在电脑终端按 `y` 回车同意（支持 `y` / `n` / `qr` / `update` / `channel stable|beta` 指令，亦支持 `--check-update` / `--channel` / `--update-source` 参数）。
+- **更新渠道与检查更新**：macOS 偏好设置、Android 设置页及 Windows/Linux 服务端均支持切换 **稳定版（Stable）** / **预览版（Beta）** 渠道、自定义镜像/清单源，以及一键检查与下载更新。
 
 ### 3. Android 手机端
 

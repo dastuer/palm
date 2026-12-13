@@ -68,6 +68,7 @@ fun TouchpadScreen(
     isDragging: Boolean,
     hudMessage: String?,
     imeOpen: Boolean,
+    hasUpdateBadge: Boolean = false,
     onOpenConnect: () -> Unit,
     onOpenRemote: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -125,6 +126,7 @@ fun TouchpadScreen(
                 TopIconButton(
                     icon = Icons.Rounded.Tune,
                     desc = "设置",
+                    showBadge = hasUpdateBadge,
                     onClick = onOpenSettings,
                 )
             }
@@ -420,6 +422,7 @@ private fun ConnectionStatusPill(
 private fun TopIconButton(
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     desc: String,
+    showBadge: Boolean = false,
     onClick: () -> Unit,
 ) {
     val p = LocalPalmPalette.current
@@ -433,5 +436,15 @@ private fun TopIconButton(
         contentAlignment = Alignment.Center,
     ) {
         Icon(icon, contentDescription = desc, tint = p.textPrimary, modifier = Modifier.size(19.dp))
+        if (showBadge) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(top = 6.dp, end = 6.dp)
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(p.accent),
+            )
+        }
     }
 }

@@ -4,6 +4,7 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
@@ -31,10 +32,13 @@ import io.palm.android.core.PairUriParser
 import io.palm.android.core.PalmConnection
 import io.palm.android.core.PrefsStore
 import io.palm.android.core.ProtocolV2
+import io.palm.android.core.UpdateManager
+import io.palm.android.core.UpdateUiState
 import io.palm.android.ui.ConnectSheet
 import io.palm.android.ui.RemoteSheet
 import io.palm.android.ui.SettingsScreen
 import io.palm.android.ui.TouchpadScreen
+import io.palm.android.ui.UpdateDialog
 import io.palm.android.ui.theme.PalmTheme
 import kotlinx.coroutines.delay
 
@@ -44,6 +48,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var connection: PalmConnection
     private lateinit var discovery: MdnsDiscovery
     private lateinit var engine: GestureEngine
+    private lateinit var updateManager: UpdateManager
 
     private val isDraggingState = mutableStateOf(false)
     private val hudMessage = mutableStateOf<String?>(null)
@@ -66,6 +71,7 @@ class MainActivity : ComponentActivity() {
 
         store = PrefsStore(this)
         connection = PalmConnection(applicationContext, store)
+        updateManager = UpdateManager(applicationContext, store)
         discovery = MdnsDiscovery(this) { resolved ->
             // Automatically refresh saved host IP if Mac's DHCP address changed!
             store.updateHostAddressIfKnown(resolved.serverId, resolved.address, resolved.displayName)
@@ -101,13 +107,26 @@ class MainActivity : ComponentActivity() {
             val connState by connection.state.collectAsState()
             val discovered by discovery.hosts.collectAsState()
             val scanning by discovery.scanning.collectAsState()
+            val updateState by updateManager.state.collectAsState()
             val isDragging by isDraggingState
             val hud by hudMessage
 
             var showConnect by remember { mutableStateOf(hosts.isEmpty() && connState.phase is ConnPhase.Idle) }
             var showRemote by remember { mutableStateOf(false) }
             var showSettings by remember { mutableStateOf(false) }
+            var showUpdateDialog by remember { mutableStateOf(false) }
             var imeOpen by remember { mutableStateOf(false) }
+
+            val hasUpdateBadge = when (val u = updateState) {
+                is UpdateUiState.Available -> u.info.version != prefs.ignoredUpdateVersion
+                is UpdateUiState.Downloading -> true
+                is UpdateUiState.ReadyToInstall -> u.info.version != prefs.ignoredUpdateVersion
+                else -> false
+            }
+
+            LaunchedEffect(Unit) {
+                updateManager.checkOnStartupIfDue()
+            }
 
             val isConnected = connState.phase is ConnPhase.Connected
             val isIdle = connState.phase is ConnPhase.Idle
@@ -178,10 +197,17 @@ class MainActivity : ComponentActivity() {
                         prefs = prefs,
                         hostPrefs = connState.hostPrefs,
                         isConnected = connState.phase is ConnPhase.Connected,
+                        updateState = updateState,
                         onUpdatePrefs = { store.updatePrefs(it) },
                         onUpdateHostPrefs = { nat, u, d, l, r ->
                             connection.updateHostPrefs(nat, u, d, l, r)
                         },
+                        onCheckUpdates = {
+                            updateManager.checkForUpdates(manual = true) {
+                                runOnUiThread { showUpdateDialog = true }
+                            }
+                        },
+                        onOpenUpdateDialog = { showUpdateDialog = true },
                         onBack = { showSettings = false },
                     )
                 } else {
@@ -192,6 +218,7 @@ class MainActivity : ComponentActivity() {
                         isDragging = isDragging,
                         hudMessage = hud,
                         imeOpen = imeOpen,
+                        hasUpdateBadge = hasUpdateBadge,
                         onOpenConnect = { showConnect = true },
                         onOpenRemote = { showRemote = true },
                         onOpenSettings = { showSettings = true },
@@ -276,6 +303,41 @@ class MainActivity : ComponentActivity() {
                         onDismiss = { showRemote = false },
                     )
                 }
+
+                if (showUpdateDialog) {
+                    UpdateDialog(
+                        state = updateState,
+                        channel = prefs.updateChannel,
+                        onDownload = { info ->
+                            updateManager.downloadUpdate(info) { apkFile ->
+                                runOnUiThread {
+                                    if (!updateManager.installApk(this@MainActivity, apkFile)) {
+                                        Toast.makeText(
+                                            this@MainActivity,
+                                            "无法拉起安装器，请改用浏览器下载",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                }
+                            }
+                        },
+                        onCancelDownload = { updateManager.cancelDownload() },
+                        onInstallApk = { apkFile ->
+                            if (!updateManager.installApk(this@MainActivity, apkFile)) {
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    "无法拉起安装器，请在系统设置允许安装未知来源应用",
+                                    Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        },
+                        onOpenBrowser = { url -> openExternalUrl(url) },
+                        onIgnoreVersion = { ver ->
+                            store.updatePrefs { it.copy(ignoredUpdateVersion = ver) }
+                        },
+                        onDismiss = { showUpdateDialog = false },
+                    )
+                }
             }
         }
     }
@@ -300,7 +362,16 @@ class MainActivity : ComponentActivity() {
         super.onDestroy()
         discovery.stop()
         engine.releaseAll()
+        updateManager.destroy()
         connection.destroy()
+    }
+
+    private fun openExternalUrl(url: String) {
+        runCatching {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+        }.onFailure {
+            Toast.makeText(this, "无法打开浏览器链接", Toast.LENGTH_SHORT).show()
+        }
     }
 
     private fun requestHighRefreshRate() {

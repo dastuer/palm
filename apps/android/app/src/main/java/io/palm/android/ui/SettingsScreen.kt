@@ -14,12 +14,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -38,12 +40,15 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.palm.android.BuildConfig
 import io.palm.android.core.AppPrefs
 import io.palm.android.core.HostPrefsState
 import io.palm.android.core.ThemeMode
+import io.palm.android.core.UpdateChannel
+import io.palm.android.core.UpdateUiState
 import io.palm.android.ui.theme.LocalPalmPalette
 import kotlin.math.roundToInt
 
@@ -63,6 +68,7 @@ fun SettingsScreen(
     prefs: AppPrefs,
     hostPrefs: HostPrefsState,
     isConnected: Boolean,
+    updateState: UpdateUiState,
     onUpdatePrefs: ((AppPrefs) -> AppPrefs) -> Unit,
     onUpdateHostPrefs: (
         naturalScroll: Boolean?,
@@ -71,9 +77,12 @@ fun SettingsScreen(
         g3Left: String?,
         g3Right: String?,
     ) -> Unit,
+    onCheckUpdates: () -> Unit,
+    onOpenUpdateDialog: () -> Unit,
     onBack: () -> Unit,
 ) {
     val p = LocalPalmPalette.current
+    var showSourceDialog by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -229,6 +238,62 @@ fun SettingsScreen(
                 )
             }
 
+            SettingsCard("应用更新") {
+                UpdateChannelSelectorRow(
+                    selected = prefs.updateChannel,
+                    onSelect = { ch -> onUpdatePrefs { it.copy(updateChannel = ch) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "启动时自动检查更新",
+                    subtitle = "联网启动时静默检查新版本（每 12 小时最多一次）",
+                    checked = prefs.autoCheckUpdates,
+                    onChecked = { v -> onUpdatePrefs { it.copy(autoCheckUpdates = v) } },
+                )
+                SettingsDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { showSourceDialog = true }
+                        .padding(vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "更新源",
+                            fontSize = 15.sp,
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = if (prefs.updateSource.isBlank()) {
+                                "GitHub 官方（可配置下载加速镜像或自定义清单）"
+                            } else {
+                                prefs.updateSource
+                            },
+                            fontSize = 12.sp,
+                            color = p.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Text(
+                        text = if (prefs.updateSource.isBlank()) "官方" else "自定义",
+                        fontSize = 13.sp,
+                        color = p.accent,
+                        fontWeight = FontWeight.Medium,
+                    )
+                }
+                SettingsDivider()
+                CheckUpdateRow(
+                    channel = prefs.updateChannel,
+                    state = updateState,
+                    onCheck = onCheckUpdates,
+                    onOpenUpdate = onOpenUpdateDialog,
+                )
+            }
+
             Text(
                 text = "Palm v${BuildConfig.VERSION_NAME} · Protocol v2",
                 fontSize = 12.sp,
@@ -239,6 +304,14 @@ fun SettingsScreen(
             )
             Spacer(Modifier.height(12.dp))
         }
+    }
+
+    if (showSourceDialog) {
+        UpdateSourceDialog(
+            currentSource = prefs.updateSource,
+            onSave = { src -> onUpdatePrefs { it.copy(updateSource = src) } },
+            onDismiss = { showSourceDialog = false },
+        )
     }
 }
 
@@ -416,6 +489,136 @@ private fun ThemeSelectorRow(
                         fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun UpdateChannelSelectorRow(
+    selected: UpdateChannel,
+    onSelect: (UpdateChannel) -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("更新渠道", fontSize = 15.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            UpdateChannel.entries.forEach { ch ->
+                val isSelected = selected == ch
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isSelected) p.accentSoft else p.surfaceElevated)
+                        .border(
+                            width = 1.dp,
+                            color = if (isSelected) p.accent else p.hairline,
+                            shape = RoundedCornerShape(10.dp),
+                        )
+                        .clickable { onSelect(ch) }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        ch.label,
+                        fontSize = 13.sp,
+                        color = if (isSelected) p.accent else p.textSecondary,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                }
+            }
+        }
+        Text(selected.subtitle, fontSize = 12.sp, color = p.textSecondary)
+    }
+}
+
+@Composable
+private fun CheckUpdateRow(
+    channel: UpdateChannel,
+    state: UpdateUiState,
+    onCheck: () -> Unit,
+    onOpenUpdate: () -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    val hasRelease = state is UpdateUiState.Available ||
+        state is UpdateUiState.Downloading ||
+        state is UpdateUiState.ReadyToInstall
+    val isChecking = state is UpdateUiState.Checking
+
+    val statusText = when (state) {
+        UpdateUiState.Idle -> "当前版本 v${BuildConfig.VERSION_NAME}"
+        UpdateUiState.Checking -> "正在检查 ${channel.label} 渠道更新…"
+        is UpdateUiState.UpToDate -> {
+            if (state.latestVersion == BuildConfig.VERSION_NAME) {
+                "已是最新版本 v${BuildConfig.VERSION_NAME}"
+            } else {
+                "已是最新（${channel.label}最新 v${state.latestVersion}）"
+            }
+        }
+        is UpdateUiState.Available -> "发现新版本 v${state.info.version}" + if (state.info.isPrerelease) "（预览版）" else ""
+        is UpdateUiState.Downloading -> {
+            val pct = if (state.progress >= 0f) " ${(state.progress * 100).toInt()}%" else ""
+            "正在下载 v${state.info.version}$pct"
+        }
+        is UpdateUiState.ReadyToInstall -> "v${state.info.version} 已下载完成，点击安装"
+        is UpdateUiState.Error -> state.message
+    }
+
+    val statusColor = when (state) {
+        is UpdateUiState.Available, is UpdateUiState.Downloading -> p.accent
+        is UpdateUiState.ReadyToInstall, is UpdateUiState.UpToDate -> p.success
+        is UpdateUiState.Error -> p.danger
+        else -> p.textSecondary
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = !isChecking) {
+                if (hasRelease) onOpenUpdate() else onCheck()
+            }
+            .padding(vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("检查更新", fontSize = 15.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+            Text(statusText, fontSize = 12.sp, color = statusColor)
+        }
+
+        if (isChecking) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(18.dp),
+                strokeWidth = 2.dp,
+                color = p.accent,
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (hasRelease) p.accentSoft else p.surfaceElevated)
+                    .border(
+                        width = 1.dp,
+                        color = if (hasRelease) p.accent else p.hairline,
+                        shape = RoundedCornerShape(10.dp),
+                    )
+                    .clickable { if (hasRelease) onOpenUpdate() else onCheck() }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+            ) {
+                Text(
+                    text = if (hasRelease) "查看更新" else "立即检查",
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (hasRelease) p.accent else p.textPrimary,
+                )
             }
         }
     }

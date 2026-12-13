@@ -265,4 +265,94 @@ class ProtocolAndGestureTest {
         assertNotNull(bare)
         assertEquals("192.168.1.8:9000", bare!!.address)
     }
+
+    @Test
+    fun semVerOrderingFollowsSemVer2() {
+        fun v(s: String) = SemVer.parse(s)!!
+        assertTrue(v("v2.1.0") > v("2.0.1"))
+        assertTrue(v("2.2.0") > v("2.2.0-rc.1"))
+        assertTrue(v("2.2.0-rc.1") > v("2.2.0-beta.10"))
+        assertTrue(v("2.2.0-beta.10") > v("2.2.0-beta.2"))
+        assertTrue(v("2.2.0-beta.2") > v("2.2.0-alpha.9"))
+        assertTrue(v("2.2.0-alpha.1") > v("2.1.9"))
+        assertEquals(0, v("v2.1.0+build.42").compareTo(v("2.1.0")))
+        assertEquals(null, SemVer.parse("invalid-tag"))
+    }
+
+    @Test
+    fun updateChannelSelectionAndMirrorRewritingWork() {
+        val githubJson = """
+            [
+              {
+                "tag_name": "v2.2.0-beta.1",
+                "draft": false,
+                "prerelease": true,
+                "body": "Beta notes",
+                "html_url": "https://github.com/dastuer/palm/releases/tag/v2.2.0-beta.1",
+                "assets": [
+                  {
+                    "name": "palm-v2.2.0-beta.1-android.apk",
+                    "browser_download_url": "https://github.com/dastuer/palm/releases/download/v2.2.0-beta.1/palm-v2.2.0-beta.1-android.apk",
+                    "size": 2100000
+                  }
+                ]
+              },
+              {
+                "tag_name": "v2.1.0",
+                "draft": false,
+                "prerelease": false,
+                "body": "Stable notes",
+                "html_url": "https://github.com/dastuer/palm/releases/tag/v2.1.0",
+                "assets": [
+                  {
+                    "name": "palm-v2.1.0-android.apk",
+                    "browser_download_url": "https://github.com/dastuer/palm/releases/download/v2.1.0/palm-v2.1.0-android.apk",
+                    "size": 2000000
+                  }
+                ]
+              }
+            ]
+        """.trimIndent()
+
+        val stable = UpdateLogic.selectBestRelease(githubJson, UpdateChannel.STABLE, null)
+        assertNotNull(stable)
+        assertEquals("2.1.0", stable!!.version)
+        assertEquals(false, stable.isPrerelease)
+
+        val mirror = UpdateLogic.resolveSource(UpdateChannel.BETA, "https://ghfast.top")
+        assertEquals("https://ghfast.top/", mirror.mirrorPrefix)
+
+        val beta = UpdateLogic.selectBestRelease(githubJson, UpdateChannel.BETA, mirror.mirrorPrefix)
+        assertNotNull(beta)
+        assertEquals("2.2.0-beta.1", beta!!.version)
+        assertTrue(beta.isPrerelease)
+        assertEquals(
+            "https://ghfast.top/https://github.com/dastuer/palm/releases/download/v2.2.0-beta.1/palm-v2.2.0-beta.1-android.apk",
+            beta.downloadUrl,
+        )
+
+        val manifestJson = """
+            {
+              "stable": {
+                "version": "2.2.0",
+                "notes": "Custom stable",
+                "url": "https://example.com/2.2.0",
+                "assets": { "android": "https://cdn.example.com/palm-v2.2.0-android.apk" }
+              },
+              "beta": {
+                "version": "2.3.0-beta.1",
+                "notes": "Custom beta",
+                "url": "https://example.com/2.3.0-beta.1",
+                "assets": { "android": "https://cdn.example.com/palm-v2.3.0-beta.1-android.apk" }
+              }
+            }
+        """.trimIndent()
+
+        val customStable = UpdateLogic.selectBestRelease(manifestJson, UpdateChannel.STABLE, null)
+        assertEquals("2.2.0", customStable!!.version)
+        assertEquals("https://cdn.example.com/palm-v2.2.0-android.apk", customStable.downloadUrl)
+
+        val customBeta = UpdateLogic.selectBestRelease(manifestJson, UpdateChannel.BETA, null)
+        assertEquals("2.3.0-beta.1", customBeta!!.version)
+    }
 }

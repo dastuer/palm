@@ -132,6 +132,10 @@ struct PopoverView: View {
                     accessibilityBanner
                 }
 
+                if let release = model.updater.visibleBannerRelease {
+                    updateAvailableBanner(release)
+                }
+
                 ForEach(snap.pending_pairs) { req in
                     pairApprovalCard(req)
                 }
@@ -297,6 +301,53 @@ struct PopoverView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.orange.opacity(0.28), lineWidth: 1)
+        )
+    }
+
+    private func updateAvailableBanner(_ release: ReleaseInfo) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "arrow.down.circle.fill")
+                .font(.system(size: 15))
+                .foregroundStyle(.blue)
+            VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 5) {
+                    Text("发现新版本 v\(release.version)")
+                        .font(.system(size: 12.5, weight: .semibold))
+                    if release.prerelease {
+                        Text("预览版")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.blue)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(Color.blue.opacity(0.14), in: Capsule())
+                    }
+                }
+                Text("当前 v\(model.currentVersion) · \(model.updater.channel.label)渠道")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Button("查看") {
+                onOpenSettings()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.mini)
+
+            Button {
+                model.updater.ignoreVersion(release.version)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .help("忽略此版本提示")
+        }
+        .padding(10)
+        .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.blue.opacity(0.24), lineWidth: 1)
         )
     }
 
@@ -543,17 +594,42 @@ struct PopoverView: View {
     // MARK: - Footer
 
     private var footerSection: some View {
-        HStack {
+        HStack(spacing: 12) {
             Button {
                 onOpenSettings()
             } label: {
-                Label("偏好设置…", systemImage: "gearshape")
-                    .font(.system(size: 12.5))
+                HStack(spacing: 4) {
+                    Label("偏好设置…", systemImage: "gearshape")
+                        .font(.system(size: 12.5))
+                    if model.updater.hasUnignoredUpdate {
+                        Circle()
+                            .fill(Color.blue)
+                            .frame(width: 6, height: 6)
+                    }
+                }
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
 
             Spacer()
+
+            Button {
+                onOpenSettings()
+                model.checkForUpdates(manual: true)
+            } label: {
+                if case .checking = model.updater.state {
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("检查中…")
+                            .font(.system(size: 12))
+                    }
+                } else {
+                    Text(model.updater.hasUnignoredUpdate ? "有新版本" : "检查更新")
+                        .font(.system(size: 12.5))
+                        .foregroundStyle(model.updater.hasUnignoredUpdate ? Color.blue : Color.secondary)
+                }
+            }
+            .buttonStyle(.plain)
 
             Button {
                 model.shutdownAndQuit()
