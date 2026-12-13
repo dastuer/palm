@@ -123,6 +123,133 @@ class ProtocolAndGestureTest {
     }
 
     @Test
+    fun twoFingerScrollDoesNotFalseTriggerPinch() {
+        // 1. Parallel vertical scroll
+        assertEquals(
+            TwoFingerIntent.Scroll,
+            GestureMath.classifyTwoFinger(
+                startAX = 100f, startAY = 200f,
+                startBX = 140f, startBY = 200f,
+                curAX = 100f, curAY = 208f,
+                curBX = 140f, curBY = 208f,
+            ),
+        )
+
+        // 2. Staggered vertical scroll: fingers stacked 40dp apart, one finger still, other slides 14dp
+        // (Previously crossed both 22% ratio and 12dp delta before scroll dead zone and locked into Pinch!)
+        assertEquals(
+            TwoFingerIntent.Scroll,
+            GestureMath.classifyTwoFinger(
+                startAX = 100f, startAY = 200f,
+                startBX = 100f, startBY = 240f,
+                curAX = 100f, curAY = 200f,
+                curBX = 100f, curBY = 254f,
+            ),
+        )
+
+        // 3. Staggered scroll even before center reaches 7dp must stay Undecided, never Pinch
+        assertEquals(
+            TwoFingerIntent.Undecided,
+            GestureMath.classifyTwoFinger(
+                startAX = 100f, startAY = 200f,
+                startBX = 100f, startBY = 240f,
+                curAX = 100f, curAY = 200f,
+                curBX = 100f, curBY = 253f,
+            ),
+        )
+
+        // 4. Uneven-speed same-direction scroll (both move down, one much faster than the other)
+        assertEquals(
+            TwoFingerIntent.Scroll,
+            GestureMath.classifyTwoFinger(
+                startAX = 100f, startAY = 200f,
+                startBX = 100f, startBY = 240f,
+                curAX = 100f, curAY = 204f,
+                curBX = 100f, curBY = 260f,
+            ),
+        )
+
+        // 5. Side-by-side scroll with accidental outward finger splay
+        assertEquals(
+            TwoFingerIntent.Scroll,
+            GestureMath.classifyTwoFinger(
+                startAX = 100f, startAY = 200f,
+                startBX = 135f, startBY = 200f,
+                curAX = 93f, curAY = 212f,
+                curBX = 142f, curBY = 212f,
+            ),
+        )
+
+        // 6. Pure two-finger rotation without zoom must not trigger Pinch
+        assertEquals(
+            TwoFingerIntent.Undecided,
+            GestureMath.classifyTwoFinger(
+                startAX = 100f, startAY = 200f,
+                startBX = 160f, startBY = 200f,
+                curAX = 104f, curAY = 185f,
+                curBX = 156f, curBY = 215f,
+            ),
+        )
+    }
+
+    @Test
+    fun intentionalTwoFingerPinchStillRecognizesReliably() {
+        // 1. Symmetric spread (zoom in)
+        assertEquals(
+            TwoFingerIntent.Pinch,
+            GestureMath.classifyTwoFinger(
+                startAX = 100f, startAY = 200f,
+                startBX = 150f, startBY = 200f,
+                curAX = 92f, curAY = 200f,
+                curBX = 158f, curBY = 200f,
+            ),
+        )
+
+        // 2. Wide-start pinch in (zoom out) capped cleanly without requiring huge travel
+        assertEquals(
+            TwoFingerIntent.Pinch,
+            GestureMath.classifyTwoFinger(
+                startAX = 60f, startAY = 200f,
+                startBX = 240f, startBY = 200f,
+                curAX = 74f, curAY = 200f,
+                curBX = 226f, curBY = 200f,
+            ),
+        )
+
+        // 3. Diagonal asymmetric zoom-in with mild hand drift
+        assertEquals(
+            TwoFingerIntent.Pinch,
+            GestureMath.classifyTwoFinger(
+                startAX = 100f, startAY = 242f,
+                startBX = 142f, startBY = 200f,
+                curAX = 94f, curAY = 247f,
+                curBX = 153f, curBY = 197f,
+            ),
+        )
+
+        // 4. Disabled pinch setting never locks into Pinch
+        assertEquals(
+            TwoFingerIntent.Undecided,
+            GestureMath.classifyTwoFinger(
+                startAX = 100f, startAY = 200f,
+                startBX = 150f, startBY = 200f,
+                curAX = 80f, curAY = 200f,
+                curBX = 170f, curBY = 200f,
+                pinchEnabled = false,
+            ),
+        )
+    }
+
+    @Test
+    fun pinchDeltaPermilleClampsSmallSpacingFloor() {
+        // Normal spacing (~100dp): +10dp -> +100 permille
+        assertEquals(100f, GestureMath.pinchDeltaPermille(100f, 110f), 0.1f)
+        // Close spacing (15dp -> 10dp): clamped by 48dp floor so jitter doesn't explode zoom-out steps
+        val closeDelta = GestureMath.pinchDeltaPermille(15f, 10f)
+        assertTrue("expected bounded delta, got $closeDelta", closeDelta > -120f && closeDelta < -90f)
+    }
+
+    @Test
     fun pairUriParserHandlesPalmDeepLinkAndBareAddress() {
         val parsed = PairUriParser.parse(
             "palm://pair?h=192.168.10.100&p=8787&t=abcdef123456&id=srv1&n=Huah%20Mac",

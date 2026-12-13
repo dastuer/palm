@@ -27,6 +27,7 @@ data class AppPrefs(
     val tapAndDrag: Boolean = true,
     val longPressDrag: Boolean = true,
     val longPressMs: Int = 420,
+    val pinchToZoom: Boolean = true,
     val showClickBar: Boolean = false,
     val hapticsEnabled: Boolean = true,
     val keepScreenOn: Boolean = true,
@@ -65,6 +66,7 @@ class PrefsStore(context: Context) {
             .putBoolean("tap_drag", next.tapAndDrag)
             .putBoolean("lp_drag", next.longPressDrag)
             .putInt("lp_ms", next.longPressMs)
+            .putBoolean("pinch_zoom", next.pinchToZoom)
             .putBoolean("click_bar", next.showClickBar)
             .putBoolean("haptics", next.hapticsEnabled)
             .putBoolean("keep_on", next.keepScreenOn)
@@ -121,6 +123,7 @@ class PrefsStore(context: Context) {
         tapAndDrag = sp.getBoolean("tap_drag", true),
         longPressDrag = sp.getBoolean("lp_drag", true),
         longPressMs = sp.getInt("lp_ms", 420),
+        pinchToZoom = sp.getBoolean("pinch_zoom", true),
         showClickBar = sp.getBoolean("click_bar", false),
         hapticsEnabled = sp.getBoolean("haptics", true),
         keepScreenOn = sp.getBoolean("keep_on", true),

@@ -349,6 +349,7 @@ class MainActivity : ComponentActivity() {
         options.tapAndDrag = p.tapAndDrag
         options.longPressDrag = p.longPressDrag
         options.longPressMs = p.longPressMs.toLong()
+        options.pinchToZoom = p.pinchToZoom
     }
 
     private fun showHud(msg: String) {
@@ -382,6 +383,7 @@ class MainActivity : ComponentActivity() {
             HapticCue.RightClick -> VibrationEffect.createOneShot(14, 110)
             HapticCue.DragStart -> VibrationEffect.createOneShot(20, 170)
             HapticCue.DragEnd -> VibrationEffect.createOneShot(10, 80)
+            HapticCue.Pinch -> VibrationEffect.createOneShot(12, 95)
             HapticCue.ThreeFinger -> VibrationEffect.createOneShot(18, 150)
         }
         vibrator.vibrate(effect)

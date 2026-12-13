@@ -7,12 +7,32 @@ import android.view.MotionEvent
 import io.palm.android.core.ProtocolV2.ScrollPhase
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
+
+enum class TwoFingerIntent {
+    Undecided,
+    Scroll,
+    Pinch,
+}
 
 /**
  * Pure gesture math verified against `spec/gesture-vectors.json`.
  */
 object GestureMath {
+    internal const val SCROLL_START_DEAD_ZONE_DP = 7f
+    private const val SCROLL_PINCH_GUARD_DP = 13f
+    private const val PINCH_MIN_START_DIST_DP = 16f
+    private const val PINCH_MIN_DELTA_DP = 16f
+    private const val PINCH_MAX_START_DELTA_DP = 28f
+    private const val PINCH_RATIO_THRESH = 0.24f
+    private const val PINCH_MIN_PER_FINGER_DP = 4.5f
+    private const val PINCH_GUARD_PER_FINGER_DP = 3.0f
+    private const val PINCH_DOMINANCE_RATIO = 1.8f
+    private const val PINCH_MAX_COS_ANGLE = -0.25f
+    private const val PINCH_MIN_DENOM_DP = 48f
+
     /**
      * Phone-to-desktop smoothstep pointer acceleration curve (matches `spec/gesture-vectors.json`).
      * - Slow micro-aiming (<35 dp/s): 0.90x precision floor
@@ -38,6 +58,99 @@ object GestureMath {
             else -> dx to dy
         }
     }
+
+    /**
+     * Classify initial two-finger motion into Scroll vs Pinch without false-triggering zoom
+     * during staggered, uneven-speed, or slightly splaying two-finger scrolls.
+     *
+     * Pinch requires BOTH fingers to travel radially in opposite directions along the midpoint axis,
+     * with an obtuse angle between finger displacements and spacing delta dominating center translation.
+     */
+    fun classifyTwoFinger(
+        startAX: Float,
+        startAY: Float,
+        startBX: Float,
+        startBY: Float,
+        curAX: Float,
+        curAY: Float,
+        curBX: Float,
+        curBY: Float,
+        pinchEnabled: Boolean = true,
+    ): TwoFingerIntent {
+        val dax = curAX - startAX
+        val day = curAY - startAY
+        val dbx = curBX - startBX
+        val dby = curBY - startBY
+
+        val centerMove = hypot(((dax + dbx) * 0.5f).toDouble(), ((day + dby) * 0.5f).toDouble()).toFloat()
+        if (!pinchEnabled) {
+            return if (centerMove >= SCROLL_START_DEAD_ZONE_DP) TwoFingerIntent.Scroll else TwoFingerIntent.Undecided
+        }
+
+        val r0x = startBX - startAX
+        val r0y = startBY - startAY
+        val startDist = hypot(r0x.toDouble(), r0y.toDouble()).toFloat()
+        val rx = curBX - curAX
+        val ry = curBY - curAY
+        val curDist = hypot(rx.toDouble(), ry.toDouble()).toFloat()
+        val distDelta = curDist - startDist
+        val absDistDelta = abs(distDelta)
+
+        var looksLikePinch = false
+        if (startDist >= PINCH_MIN_START_DIST_DP && absDistDelta > 0f) {
+            // Bisector of start & current inter-finger vectors cancels pure two-finger rotation.
+            val midX = r0x + rx
+            val midY = r0y + ry
+            val midLen = hypot(midX.toDouble(), midY.toDouble()).toFloat()
+            val ux = if (midLen > 1e-3f) midX / midLen else r0x / startDist
+            val uy = if (midLen > 1e-3f) midY / midLen else r0y / startDist
+
+            val radA = -(dax * ux + day * uy)
+            val radB = dbx * ux + dby * uy
+            val pinchSign = if (distDelta >= 0f) 1f else -1f
+            val alignedA = radA * pinchSign
+            val alignedB = radB * pinchSign
+
+            val dot = dax * dbx + day * dby
+            val magA = hypot(dax.toDouble(), day.toDouble()).toFloat()
+            val magB = hypot(dbx.toDouble(), dby.toDouble()).toFloat()
+            val requiredDelta = max(
+                PINCH_MIN_DELTA_DP,
+                min(startDist * PINCH_RATIO_THRESH, PINCH_MAX_START_DELTA_DP),
+            )
+
+            if (
+                absDistDelta >= requiredDelta &&
+                alignedA >= PINCH_MIN_PER_FINGER_DP &&
+                alignedB >= PINCH_MIN_PER_FINGER_DP &&
+                magA > 0f &&
+                magB > 0f &&
+                dot <= PINCH_MAX_COS_ANGLE * magA * magB &&
+                absDistDelta >= centerMove * PINCH_DOMINANCE_RATIO
+            ) {
+                return TwoFingerIntent.Pinch
+            }
+
+            looksLikePinch = alignedA >= PINCH_GUARD_PER_FINGER_DP &&
+                alignedB >= PINCH_GUARD_PER_FINGER_DP &&
+                dot < 0f &&
+                absDistDelta > centerMove * 1.4f
+        }
+
+        val scrollThresh = if (looksLikePinch) SCROLL_PINCH_GUARD_DP else SCROLL_START_DEAD_ZONE_DP
+        return if (centerMove >= scrollThresh) TwoFingerIntent.Scroll else TwoFingerIntent.Undecided
+    }
+
+    /**
+     * Converts frame-to-frame finger spacing change into permille scale delta.
+     * Clamps the denominator floor so zooming out with closely-spaced fingers stays smooth
+     * instead of exploding into multiple Cmd+- steps on tiny jitter.
+     */
+    fun pinchDeltaPermille(prevDistDp: Float, curDistDp: Float): Float {
+        if (prevDistDp <= 4f) return 0f
+        val denom = prevDistDp.coerceAtLeast(PINCH_MIN_DENOM_DP)
+        return ((curDistDp - prevDistDp) / denom) * 1000f
+    }
 }
 
 enum class HapticCue {
@@ -45,6 +158,7 @@ enum class HapticCue {
     RightClick,
     DragStart,
     DragEnd,
+    Pinch,
     ThreeFinger,
 }
 
@@ -81,6 +195,7 @@ class GestureEngine(
         var tapAndDrag: Boolean = true,
         var longPressDrag: Boolean = true,
         var longPressMs: Long = 420L,
+        var pinchToZoom: Boolean = true,
     )
 
     val options = Options()
@@ -126,9 +241,12 @@ class GestureEngine(
 
     // Two-finger scroll / pinch tracking
     private var twoIds = IntArray(0)
+    private var twoStartAX = 0f
+    private var twoStartAY = 0f
+    private var twoStartBX = 0f
+    private var twoStartBY = 0f
     private var twoCenterX = 0f
     private var twoCenterY = 0f
-    private var twoDistStart = 0f
     private var twoDistPrev = 0f
     private var twoStartSec = 0.0
     private var twoTotalMoveDp = 0f
@@ -315,6 +433,13 @@ class GestureEngine(
                         sendBinary(ProtocolV2.pinchFrame(ScrollPhase.Cancelled, 0))
                     }
                     enterThreeFinger()
+                } else if (
+                    count == 2 &&
+                    !twoScrollStarted &&
+                    !twoPinchLocked &&
+                    (twoIds.size < 2 || !points.containsKey(twoIds[0]) || !points.containsKey(twoIds[1]))
+                ) {
+                    enterTwoFinger()
                 }
             }
             else -> {}
@@ -469,10 +594,13 @@ class GestureEngine(
         twoIds = intArrayOf(entries[0].key, entries[1].key)
         val a = entries[0].value
         val b = entries[1].value
+        twoStartAX = a.xDp
+        twoStartAY = a.yDp
+        twoStartBX = b.xDp
+        twoStartBY = b.yDp
         twoCenterX = (a.xDp + b.xDp) * 0.5f
         twoCenterY = (a.yDp + b.yDp) * 0.5f
-        twoDistStart = hypot((a.xDp - b.xDp).toDouble(), (a.yDp - b.yDp).toDouble()).toFloat()
-        twoDistPrev = twoDistStart
+        twoDistPrev = hypot((a.xDp - b.xDp).toDouble(), (a.yDp - b.yDp).toDouble()).toFloat()
         twoStartSec = nowSec()
         velocitySamples.clear()
         velocitySamples.addLast(VelocitySample(twoStartSec, twoCenterX, twoCenterY))
@@ -493,21 +621,36 @@ class GestureEngine(
 
         // Decide mutual-exclusion between Scroll and Pinch once movement crosses threshold.
         if (!twoPinchLocked && !twoScrollStarted) {
-            val distDelta = abs(dist - twoDistStart)
-            val distRatio = if (twoDistStart > 4f) distDelta / twoDistStart else 0f
-            if (distRatio >= PINCH_RATIO_THRESH && distDelta >= PINCH_MIN_DELTA_DP) {
-                twoPinchLocked = true
-                sendBinary(ProtocolV2.scrollFrame(ScrollPhase.Cancelled, 0f, 0f))
-                sendBinary(ProtocolV2.pinchFrame(ScrollPhase.Began, 0))
-            } else if (twoTotalMoveDp >= SCROLL_START_DEAD_ZONE_DP) {
-                twoScrollStarted = true
-                sendBinary(ProtocolV2.scrollFrame(ScrollPhase.Began, 0f, 0f))
+            when (
+                GestureMath.classifyTwoFinger(
+                    startAX = twoStartAX,
+                    startAY = twoStartAY,
+                    startBX = twoStartBX,
+                    startBY = twoStartBY,
+                    curAX = a.xDp,
+                    curAY = a.yDp,
+                    curBX = b.xDp,
+                    curBY = b.yDp,
+                    pinchEnabled = options.pinchToZoom,
+                )
+            ) {
+                TwoFingerIntent.Pinch -> {
+                    twoPinchLocked = true
+                    sendBinary(ProtocolV2.scrollFrame(ScrollPhase.Cancelled, 0f, 0f))
+                    sendBinary(ProtocolV2.pinchFrame(ScrollPhase.Began, 0))
+                    onHaptic(HapticCue.Pinch)
+                    onGestureHud("双指缩放")
+                }
+                TwoFingerIntent.Scroll -> {
+                    twoScrollStarted = true
+                    sendBinary(ProtocolV2.scrollFrame(ScrollPhase.Began, 0f, 0f))
+                }
+                TwoFingerIntent.Undecided -> {}
             }
         }
 
-        if (twoPinchLocked && twoDistPrev > 4f) {
-            val permille = ((dist - twoDistPrev) / twoDistPrev) * 1000f
-            pinchAccPermille += permille
+        if (twoPinchLocked) {
+            pinchAccPermille += GestureMath.pinchDeltaPermille(twoDistPrev, dist)
         } else if (twoScrollStarted) {
             val (bx, by) = GestureMath.applyScrollAxisBias(dx, dy)
             scrollAccX += bx
@@ -748,9 +891,6 @@ class GestureEngine(
         private const val TWO_TAP_DEAD_ZONE_DP = 9f
         private const val MULTI_TAP_WINDOW_SEC = 0.27
         private const val MULTI_TAP_RADIUS_DP = 18.0
-        private const val SCROLL_START_DEAD_ZONE_DP = 7f
-        private const val PINCH_RATIO_THRESH = 0.22f
-        private const val PINCH_MIN_DELTA_DP = 12f
         private const val THREE_FINGER_THRESH_DP = 34.0
         private const val SCROLL_BASE_GAIN = 1.65f
         private const val INERTIA_DECAY_60HZ = 0.942f

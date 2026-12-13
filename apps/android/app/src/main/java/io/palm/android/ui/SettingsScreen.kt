@@ -176,6 +176,13 @@ fun SettingsScreen(
                 }
                 SettingsDivider()
                 SwitchRow(
+                    title = "双指捏合缩放",
+                    subtitle = "双指相向捏合或张开时缩放页面（关闭后双指仅用于滚动）",
+                    checked = prefs.pinchToZoom,
+                    onChecked = { v -> onUpdatePrefs { it.copy(pinchToZoom = v) } },
+                )
+                SettingsDivider()
+                SwitchRow(
                     title = "显示底部左右键条",
                     subtitle = "在触控板下方增加一条紧凑的左右键按压条",
                     checked = prefs.showClickBar,
