@@ -12,8 +12,8 @@ android {
         applicationId = "io.palm.client"
         minSdk = 26
         targetSdk = 36
-        versionCode = 23
-        versionName = "2.1.1"
+        versionCode = 24
+        versionName = "2.1.2"
     }
 
     buildTypes {

@@ -129,13 +129,34 @@ enum UpdateState: Equatable {
     case upToDate(latest: String, checkedAt: Date)
     case available(ReleaseInfo)
     case downloading(ReleaseInfo, progress: Double)
-    case downloaded(ReleaseInfo, fileURL: URL)
+    case preparing(ReleaseInfo)
+    case readyToInstall(
+        ReleaseInfo,
+        preparedAppURL: URL,
+        archiveURL: URL,
+        canSelfInstall: Bool,
+        selfInstallHint: String?
+    )
+    case installing(ReleaseInfo)
     case failed(String)
 }
 
 private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
     var onProgress: ((Double) -> Void)?
     var onComplete: ((Result<URL, Error>) -> Void)?
+
+    private let lock = NSLock()
+    private var completed = false
+
+    private func emitComplete(_ result: Result<URL, Error>) {
+        lock.lock()
+        let shouldEmit = !completed
+        completed = true
+        lock.unlock()
+        if shouldEmit {
+            onComplete?(result)
+        }
+    }
 
     func urlSession(
         _ session: URLSession,
@@ -154,20 +175,30 @@ private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate {
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
+        if let http = downloadTask.response as? HTTPURLResponse,
+           !(200...299).contains(http.statusCode) {
+            emitComplete(.failure(NSError(
+                domain: "PalmUpdate",
+                code: http.statusCode,
+                userInfo: [NSLocalizedDescriptionKey: "下载安装包失败（HTTP \(http.statusCode)）"]
+            )))
+            return
+        }
+
         // Move to a stable temp path before URLSession deletes `location` upon return.
         let staging = FileManager.default.temporaryDirectory
             .appendingPathComponent("palm-update-\(UUID().uuidString).tmp")
         do {
             try FileManager.default.moveItem(at: location, to: staging)
-            onComplete?(.success(staging))
+            emitComplete(.success(staging))
         } catch {
-            onComplete?(.failure(error))
+            emitComplete(.failure(error))
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         if let error {
-            onComplete?(.failure(error))
+            emitComplete(.failure(error))
         }
     }
 }
@@ -177,6 +208,7 @@ final class UpdateManager: ObservableObject {
     private static let githubLatestURL = "https://api.github.com/repos/dastuer/palm/releases/latest"
     private static let githubReleasesURL = "https://api.github.com/repos/dastuer/palm/releases?per_page=20"
     private static let releasesPageURL = URL(string: "https://github.com/dastuer/palm/releases")!
+    private nonisolated static let expectedBundleId = "io.palm.macos"
     private static let autoCheckCooldown: TimeInterval = 12 * 3600
 
     private enum DefaultsKey {
@@ -193,10 +225,17 @@ final class UpdateManager: ObservableObject {
     @Published var state: UpdateState = .idle
     @Published var ignoredVersion: String
 
+    /// Called when an update package has been downloaded, extracted, and verified,
+    /// and is ready to prompt the user for installation confirmation.
+    var onReadyToPrompt: ((ReleaseInfo) -> Void)?
+
     private var downloadSession: URLSession?
     private var downloadTask: URLSessionDownloadTask?
     private var downloadDelegate: DownloadDelegate?
+    private var prepareTask: Task<Void, Never>?
+    private var periodicCheckTask: Task<Void, Never>?
     private var hasRunStartupCheck = false
+    private var lastAutoPromptedVersion: String?
 
     init() {
         let ud = UserDefaults.standard
@@ -211,12 +250,16 @@ final class UpdateManager: ObservableObject {
     }
 
     var bundleVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.1"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.2"
     }
 
     var visibleBannerRelease: ReleaseInfo? {
         switch state {
-        case .available(let info), .downloading(let info, _), .downloaded(let info, _):
+        case .available(let info),
+             .downloading(let info, _),
+             .preparing(let info),
+             .readyToInstall(let info, _, _, _, _),
+             .installing(let info):
             return info.version == ignoredVersion ? nil : info
         default:
             return nil
@@ -225,6 +268,13 @@ final class UpdateManager: ObservableObject {
 
     var hasUnignoredUpdate: Bool {
         visibleBannerRelease != nil
+    }
+
+    var isReadyToInstall: Bool {
+        if case .readyToInstall(let info, _, _, _, _) = state {
+            return info.version != ignoredVersion
+        }
+        return false
     }
 
     func syncFromHost(channel rawChannel: String, autoCheck: Bool, source: String) {
@@ -248,6 +298,13 @@ final class UpdateManager: ObservableObject {
         UserDefaults.standard.set(version, forKey: DefaultsKey.ignoredVersion)
     }
 
+    func cleanupObsoleteUpdates(currentVersion: String) {
+        let curVer = currentVersion.isEmpty ? bundleVersion : currentVersion
+        Task.detached(priority: .background) {
+            Self.removeCachedVersionsNotNewerThan(curVer)
+        }
+    }
+
     func checkOnStartupIfDue(currentVersion: String) {
         guard !hasRunStartupCheck else { return }
         hasRunStartupCheck = true
@@ -259,9 +316,26 @@ final class UpdateManager: ObservableObject {
         checkForUpdates(currentVersion: currentVersion, manual: false)
     }
 
+    func startPeriodicAutoChecks(currentVersionProvider: @escaping @MainActor () -> String) {
+        guard periodicCheckTask == nil else { return }
+        periodicCheckTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(Self.autoCheckCooldown * 1_000_000_000))
+                guard let self, !Task.isCancelled else { break }
+                if self.autoCheckEnabled {
+                    self.checkForUpdates(currentVersion: currentVersionProvider(), manual: false)
+                }
+            }
+        }
+    }
+
     func checkForUpdates(currentVersion: String, manual: Bool) {
-        if case .checking = state { return }
-        if case .downloading = state { return }
+        switch state {
+        case .checking, .downloading, .preparing, .installing:
+            return
+        default:
+            break
+        }
 
         let targetChannel = channel
         let source = customSource.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -304,7 +378,19 @@ final class UpdateManager: ObservableObject {
                         ignoredVersion = ""
                         UserDefaults.standard.set("", forKey: DefaultsKey.ignoredVersion)
                     }
-                    state = .available(best)
+
+                    // Respect user's ignored version on automatic background checks.
+                    if !manual && ignoredVersion == best.version {
+                        state = .available(best)
+                        return
+                    }
+
+                    // Automatically download & verify the macOS package once a new version is found.
+                    if best.downloadURL != nil {
+                        downloadAndPrepareUpdate(best, currentVersion: curVer, triggeredManually: manual)
+                    } else {
+                        state = .available(best)
+                    }
                 } else {
                     state = .upToDate(latest: best.version, checkedAt: Date())
                 }
@@ -316,13 +402,83 @@ final class UpdateManager: ObservableObject {
         }
     }
 
-    func downloadUpdate(_ info: ReleaseInfo) {
+    func downloadUpdate(_ info: ReleaseInfo, currentVersion: String? = nil) {
+        let curVer = currentVersion ?? bundleVersion
+        downloadAndPrepareUpdate(info, currentVersion: curVer, triggeredManually: true)
+    }
+
+    private func downloadAndPrepareUpdate(
+        _ info: ReleaseInfo,
+        currentVersion: String,
+        triggeredManually: Bool
+    ) {
         guard let url = info.downloadURL else {
-            openReleasePage(info)
+            if triggeredManually {
+                openReleasePage(info)
+            } else {
+                state = .available(info)
+            }
             return
         }
+
+        // Reuse already prepared & validated bundle in cache if present.
+        if case .readyToInstall(let curInfo, let appURL, _, _, _) = state,
+           curInfo.version == info.version,
+           FileManager.default.fileExists(atPath: appURL.path) {
+            emitPromptIfNeeded(info, force: triggeredManually)
+            return
+        }
+
         cancelDownload()
 
+        let fileName = info.assetName ?? "Palm-v\(info.version)-macos.zip"
+        state = .preparing(info)
+
+        prepareTask = Task { [weak self] in
+            guard let self else { return }
+
+            // Check if a valid extracted bundle already exists in cache from a prior session.
+            let cached = await Task.detached(priority: .utility) {
+                Self.loadValidatedCachedBundle(
+                    version: info.version,
+                    fileName: fileName,
+                    currentVersion: currentVersion
+                )
+            }.value
+
+            guard !Task.isCancelled else { return }
+
+            if let (appURL, archiveURL) = cached {
+                let target = Self.evaluateInstallTarget()
+                self.state = .readyToInstall(
+                    info,
+                    preparedAppURL: appURL,
+                    archiveURL: archiveURL,
+                    canSelfInstall: target.canSelfInstall,
+                    selfInstallHint: target.hint
+                )
+                self.emitPromptIfNeeded(info, force: triggeredManually)
+                return
+            }
+
+            // Otherwise clean stale sibling caches and download fresh archive.
+            self.startArchiveDownload(
+                url: url,
+                info: info,
+                fileName: fileName,
+                currentVersion: currentVersion,
+                triggeredManually: triggeredManually
+            )
+        }
+    }
+
+    private func startArchiveDownload(
+        url: URL,
+        info: ReleaseInfo,
+        fileName: String,
+        currentVersion: String,
+        triggeredManually: Bool
+    ) {
         let delegate = DownloadDelegate()
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 30
@@ -348,33 +504,62 @@ final class UpdateManager: ObservableObject {
 
                 switch result {
                 case .success(let stagingURL):
-                    let downloadsDir = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
-                        ?? FileManager.default.temporaryDirectory
-                    let fileName = info.assetName ?? "Palm-v\(info.version)-macos.zip"
-                    let destURL = downloadsDir.appendingPathComponent(fileName)
-                    do {
-                        if FileManager.default.fileExists(atPath: destURL.path) {
-                            try FileManager.default.removeItem(at: destURL)
+                    self.state = .preparing(info)
+                    self.prepareTask = Task { [weak self] in
+                        guard let self else { return }
+                        let prepared = await Task.detached(priority: .utility) { () -> Result<(URL, URL), Error> in
+                            do {
+                                let res = try Self.extractAndValidateArchive(
+                                    stagingURL: stagingURL,
+                                    fileName: fileName,
+                                    info: info,
+                                    currentVersion: currentVersion
+                                )
+                                return .success(res)
+                            } catch {
+                                try? FileManager().removeItem(at: stagingURL)
+                                return .failure(error)
+                            }
+                        }.value
+
+                        guard !Task.isCancelled else { return }
+
+                        switch prepared {
+                        case .success(let (appURL, archiveURL)):
+                            let target = Self.evaluateInstallTarget()
+                            self.state = .readyToInstall(
+                                info,
+                                preparedAppURL: appURL,
+                                archiveURL: archiveURL,
+                                canSelfInstall: target.canSelfInstall,
+                                selfInstallHint: target.hint
+                            )
+                            self.emitPromptIfNeeded(info, force: triggeredManually)
+                        case .failure(let error):
+                            if triggeredManually {
+                                self.state = .failed("校验安装包失败：\(error.localizedDescription)")
+                            } else {
+                                self.state = .available(info)
+                            }
                         }
-                        try FileManager.default.moveItem(at: stagingURL, to: destURL)
-                        self.state = .downloaded(info, fileURL: destURL)
-                    } catch {
-                        try? FileManager.default.removeItem(at: stagingURL)
-                        self.state = .failed("保存安装包失败：\(error.localizedDescription)")
                     }
+
                 case .failure(let error):
                     let nsErr = error as NSError
                     if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
                         self.state = .available(info)
-                    } else {
+                    } else if triggeredManually {
                         self.state = .failed("下载失败：\(error.localizedDescription)")
+                    } else {
+                        // On silent background check, fall back cleanly so user can retry manually.
+                        self.state = .available(info)
                     }
                 }
             }
         }
 
         var req = URLRequest(url: url)
-        req.setValue("Palm/\(bundleVersion)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Palm/\(currentVersion)", forHTTPHeaderField: "User-Agent")
 
         self.downloadDelegate = delegate
         self.downloadSession = session
@@ -384,12 +569,71 @@ final class UpdateManager: ObservableObject {
         task.resume()
     }
 
+    private func emitPromptIfNeeded(_ info: ReleaseInfo, force: Bool) {
+        guard info.version != ignoredVersion else { return }
+        if !force && lastAutoPromptedVersion == info.version {
+            return
+        }
+        lastAutoPromptedVersion = info.version
+        onReadyToPrompt?(info)
+    }
+
     func cancelDownload() {
+        prepareTask?.cancel()
+        prepareTask = nil
         downloadTask?.cancel()
         downloadSession?.invalidateAndCancel()
         downloadTask = nil
         downloadSession = nil
         downloadDelegate = nil
+        switch state {
+        case .downloading(let info, _), .preparing(let info):
+            state = .available(info)
+        default:
+            break
+        }
+    }
+
+    /// Installs the already downloaded and verified `.app` bundle in-place and restarts Palm.
+    /// Calls `onBeforeQuit` once the detached updater helper is successfully running.
+    func installPreparedUpdate(serverPID: Int32, onBeforeQuit: () -> Void) {
+        guard case .readyToInstall(let info, let preparedAppURL, _, let canSelfInstall, let hint) = state else {
+            return
+        }
+        guard canSelfInstall else {
+            state = .failed(hint ?? "当前位置不支持直接替换安装，请打开安装包手动更新")
+            return
+        }
+
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: preparedAppURL.path) else {
+            // Cache was purged by the OS; re-download cleanly.
+            downloadAndPrepareUpdate(info, currentVersion: bundleVersion, triggeredManually: true)
+            return
+        }
+
+        let target = Self.evaluateInstallTarget()
+        guard target.canSelfInstall else {
+            state = .failed(target.hint ?? "当前位置不支持直接替换安装")
+            return
+        }
+
+        let parentPID = ProcessInfo.processInfo.processIdentifier
+        let cleanupDir = Self.versionDir(for: info.version)
+
+        do {
+            try Self.launchDetachedInstaller(
+                parentPID: parentPID,
+                serverPID: serverPID,
+                stagedAppURL: preparedAppURL,
+                targetAppURL: target.targetAppURL,
+                cleanupDirURL: cleanupDir
+            )
+            state = .installing(info)
+            onBeforeQuit()
+        } catch {
+            state = .failed("启动安装程序失败：\(error.localizedDescription)")
+        }
     }
 
     func openDownloadedFile(_ url: URL) {
@@ -409,6 +653,424 @@ final class UpdateManager: ObservableObject {
         ud.set(channel.rawValue, forKey: DefaultsKey.channel)
         ud.set(autoCheckEnabled, forKey: DefaultsKey.autoCheck)
         ud.set(customSource, forKey: DefaultsKey.source)
+    }
+
+    // MARK: - Staging, Verification & Detached Self-Installer
+
+    private nonisolated static var cacheBaseDir: URL {
+        let base = FileManager().urls(for: .cachesDirectory, in: .userDomainMask).first
+            ?? FileManager().temporaryDirectory
+        return base.appendingPathComponent("io.palm.macos", isDirectory: true)
+    }
+
+    private nonisolated static var updatesRootDir: URL {
+        cacheBaseDir.appendingPathComponent("updates", isDirectory: true)
+    }
+
+    private nonisolated static func sanitizedVersionKey(_ version: String) -> String {
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+")
+        let filtered = String(version.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" })
+        return filtered.isEmpty ? "unknown" : filtered
+    }
+
+    private nonisolated static func versionDir(for version: String) -> URL {
+        updatesRootDir.appendingPathComponent(sanitizedVersionKey(version), isDirectory: true)
+    }
+
+    private nonisolated static func removeCachedVersionsNotNewerThan(_ currentVersion: String) {
+        let fm = FileManager()
+        guard let curSV = SemVer.parse(currentVersion),
+              let entries = try? fm.contentsOfDirectory(
+                at: updatesRootDir,
+                includingPropertiesForKeys: nil,
+                options: [.skipsHiddenFiles]
+              ) else {
+            return
+        }
+        for entry in entries {
+            let name = entry.lastPathComponent
+            if let sv = SemVer.parse(name) {
+                if sv <= curSV {
+                    try? fm.removeItem(at: entry)
+                }
+            } else {
+                try? fm.removeItem(at: entry)
+            }
+        }
+    }
+
+    private nonisolated static func loadValidatedCachedBundle(
+        version: String,
+        fileName: String,
+        currentVersion: String
+    ) -> (URL, URL)? {
+        let fm = FileManager()
+        let verDir = versionDir(for: version)
+        let extractedDir = verDir.appendingPathComponent("extracted", isDirectory: true)
+        let archiveURL = verDir.appendingPathComponent(fileName)
+        guard fm.fileExists(atPath: archiveURL.path),
+              let appURL = findAppBundle(in: extractedDir) else {
+            return nil
+        }
+        do {
+            try validateAppBundle(at: appURL, expectedVersion: version, currentVersion: currentVersion)
+            return (appURL, archiveURL)
+        } catch {
+            try? fm.removeItem(at: extractedDir)
+            return nil
+        }
+    }
+
+    private nonisolated static func extractAndValidateArchive(
+        stagingURL: URL,
+        fileName: String,
+        info: ReleaseInfo,
+        currentVersion: String
+    ) throws -> (URL, URL) {
+        let fm = FileManager()
+        let root = updatesRootDir
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        // Remove older cached version directories to keep disk usage tidy.
+        let key = sanitizedVersionKey(info.version)
+        if let siblings = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil) {
+            for sibling in siblings where sibling.lastPathComponent != key {
+                try? fm.removeItem(at: sibling)
+            }
+        }
+
+        let verDir = versionDir(for: info.version)
+        try fm.createDirectory(at: verDir, withIntermediateDirectories: true)
+
+        let archiveURL = verDir.appendingPathComponent(fileName)
+        if fm.fileExists(atPath: archiveURL.path) {
+            try fm.removeItem(at: archiveURL)
+        }
+        try fm.moveItem(at: stagingURL, to: archiveURL)
+
+        let tempExtractDir = verDir.appendingPathComponent("extract-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempExtractDir, withIntermediateDirectories: true)
+        defer {
+            if fm.fileExists(atPath: tempExtractDir.path) {
+                try? fm.removeItem(at: tempExtractDir)
+            }
+        }
+
+        let dittoRes = try runProcess(
+            "/usr/bin/ditto",
+            arguments: ["-xk", archiveURL.path, tempExtractDir.path]
+        )
+        guard dittoRes.status == 0 else {
+            throw NSError(
+                domain: "PalmUpdate",
+                code: 10,
+                userInfo: [NSLocalizedDescriptionKey: "解压安装包失败：\(dittoRes.stderr.isEmpty ? "压缩包可能已损坏" : dittoRes.stderr)"]
+            )
+        }
+
+        guard let extractedApp = findAppBundle(in: tempExtractDir) else {
+            throw NSError(
+                domain: "PalmUpdate",
+                code: 11,
+                userInfo: [NSLocalizedDescriptionKey: "安装包中未找到 Palm.app"]
+            )
+        }
+
+        // Clear quarantine xattr on the extracted bundle if present.
+        _ = try? runProcess("/usr/bin/xattr", arguments: ["-dr", "com.apple.quarantine", extractedApp.path])
+
+        try validateAppBundle(at: extractedApp, expectedVersion: info.version, currentVersion: currentVersion)
+
+        let finalExtractDir = verDir.appendingPathComponent("extracted", isDirectory: true)
+        if fm.fileExists(atPath: finalExtractDir.path) {
+            try fm.removeItem(at: finalExtractDir)
+        }
+        try fm.moveItem(at: tempExtractDir, to: finalExtractDir)
+
+        guard let finalAppURL = findAppBundle(in: finalExtractDir) else {
+            throw NSError(
+                domain: "PalmUpdate",
+                code: 12,
+                userInfo: [NSLocalizedDescriptionKey: "暂存 Palm.app 失败"]
+            )
+        }
+        return (finalAppURL, archiveURL)
+    }
+
+    private nonisolated static func findAppBundle(in directory: URL) -> URL? {
+        let fm = FileManager()
+        let direct = directory.appendingPathComponent("Palm.app")
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: direct.path, isDirectory: &isDir), isDir.boolValue {
+            return direct
+        }
+
+        guard let items = try? fm.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return nil
+        }
+
+        for item in items where item.lastPathComponent != "__MACOSX" {
+            if item.pathExtension.lowercased() == "app" {
+                return item
+            }
+        }
+        for item in items where item.lastPathComponent != "__MACOSX" {
+            let nested = item.appendingPathComponent("Palm.app")
+            var nestedDir: ObjCBool = false
+            if fm.fileExists(atPath: nested.path, isDirectory: &nestedDir), nestedDir.boolValue {
+                return nested
+            }
+        }
+        return nil
+    }
+
+    private nonisolated static func validateAppBundle(
+        at appURL: URL,
+        expectedVersion: String,
+        currentVersion: String
+    ) throws {
+        let fm = FileManager()
+        let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
+        guard let plistData = fm.contents(atPath: plistURL.path),
+              let plistObj = try? PropertyListSerialization.propertyList(from: plistData, format: nil),
+              let plist = plistObj as? [String: Any] else {
+            throw NSError(
+                domain: "PalmUpdate",
+                code: 13,
+                userInfo: [NSLocalizedDescriptionKey: "安装包 Info.plist 无效"]
+            )
+        }
+
+        let bundleId = (plist["CFBundleIdentifier"] as? String) ?? ""
+        guard bundleId == expectedBundleId else {
+            throw NSError(
+                domain: "PalmUpdate",
+                code: 14,
+                userInfo: [NSLocalizedDescriptionKey: "应用标识不匹配（\(bundleId)）"]
+            )
+        }
+
+        let guiBin = appURL.appendingPathComponent("Contents/MacOS/Palm")
+        let serverBin = appURL.appendingPathComponent("Contents/MacOS/palm-server")
+        guard fm.isExecutableFile(atPath: guiBin.path),
+              fm.isExecutableFile(atPath: serverBin.path) else {
+            throw NSError(
+                domain: "PalmUpdate",
+                code: 15,
+                userInfo: [NSLocalizedDescriptionKey: "安装包缺少可执行文件"]
+            )
+        }
+
+        if let bundledVerStr = plist["CFBundleShortVersionString"] as? String,
+           let bundledSV = SemVer.parse(bundledVerStr),
+           let currentSV = SemVer.parse(currentVersion),
+           bundledSV <= currentSV {
+            throw NSError(
+                domain: "PalmUpdate",
+                code: 16,
+                userInfo: [NSLocalizedDescriptionKey: "安装包版本（v\(bundledVerStr)）不高于当前版本（v\(currentVersion)）"]
+            )
+        }
+
+        let signRes = try runProcess(
+            "/usr/bin/codesign",
+            arguments: ["--verify", "--deep", "--strict", appURL.path]
+        )
+        guard signRes.status == 0 else {
+            throw NSError(
+                domain: "PalmUpdate",
+                code: 17,
+                userInfo: [NSLocalizedDescriptionKey: "安装包签名校验未通过：\(signRes.stderr)"]
+            )
+        }
+    }
+
+    private nonisolated static func evaluateInstallTarget() -> (
+        canSelfInstall: Bool,
+        targetAppURL: URL,
+        hint: String?
+    ) {
+        let fm = FileManager()
+        let bundleURL = Bundle.main.bundleURL.resolvingSymlinksInPath().standardizedFileURL
+        let path = bundleURL.path
+
+        guard bundleURL.pathExtension.lowercased() == "app" else {
+            return (false, bundleURL, "当前以开发二进制方式运行，请从已打包的 Palm.app 启动以支持一键安装并重启")
+        }
+        if path.contains("/AppTranslocation/") {
+            return (false, bundleURL, "当前位于 macOS 安全隔离路径运行，请先将 Palm.app 移至「应用程序」目录后再直接安装")
+        }
+        if path.hasPrefix("/Volumes/") {
+            return (false, bundleURL, "当前从只读磁盘映像运行，请先将 Palm.app 拖入「应用程序」目录")
+        }
+        let parentDir = bundleURL.deletingLastPathComponent()
+        guard fm.isWritableFile(atPath: parentDir.path), fm.isWritableFile(atPath: path) else {
+            return (false, bundleURL, "当前应用目录无写入权限，请点击「在访达中显示」手动替换 Palm.app")
+        }
+        return (true, bundleURL, nil)
+    }
+
+    private nonisolated static func launchDetachedInstaller(
+        parentPID: Int32,
+        serverPID: Int32,
+        stagedAppURL: URL,
+        targetAppURL: URL,
+        cleanupDirURL: URL
+    ) throws {
+        let fm = FileManager()
+        try fm.createDirectory(at: cacheBaseDir, withIntermediateDirectories: true)
+        let logURL = cacheBaseDir.appendingPathComponent("last-update.log")
+        let scriptURL = fm.temporaryDirectory
+            .appendingPathComponent("palm-self-update-\(UUID().uuidString).sh")
+
+        let script = """
+        #!/bin/sh
+        set -eu
+
+        PARENT_PID="$1"
+        SERVER_PID="$2"
+        STAGED_APP="$3"
+        TARGET_APP="$4"
+        CLEANUP_DIR="$5"
+
+        SELF_SCRIPT="$0"
+        cleanup_self() {
+            rm -f "$SELF_SCRIPT" 2>/dev/null || true
+        }
+        trap cleanup_self EXIT
+
+        # 1. Wait for the running Palm GUI app to quit cleanly (up to 15s)
+        i=0
+        while [ "$i" -lt 75 ]; do
+            if ! kill -0 "$PARENT_PID" 2>/dev/null; then
+                break
+            fi
+            sleep 0.2
+            i=$((i + 1))
+        done
+        if kill -0 "$PARENT_PID" 2>/dev/null; then
+            kill -TERM "$PARENT_PID" 2>/dev/null || true
+            sleep 1
+        fi
+
+        # 2. Ensure the bundled palm-server daemon has exited before replacing the bundle
+        if [ -n "$SERVER_PID" ] && [ "$SERVER_PID" != "0" ]; then
+            i=0
+            while [ "$i" -lt 25 ]; do
+                if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+                    break
+                fi
+                sleep 0.2
+                i=$((i + 1))
+            done
+            if kill -0 "$SERVER_PID" 2>/dev/null; then
+                kill -TERM "$SERVER_PID" 2>/dev/null || true
+                sleep 0.8
+                kill -KILL "$SERVER_PID" 2>/dev/null || true
+            fi
+        fi
+
+        if [ ! -d "$STAGED_APP" ]; then
+            echo "Staged app missing: $STAGED_APP"
+            exit 1
+        fi
+
+        PARENT_DIR="$(dirname "$TARGET_APP")"
+        STAGE_DEST="$PARENT_DIR/.Palm.app.update.$$"
+        BACKUP_APP="$PARENT_DIR/.Palm.app.backup.$$"
+
+        rm -rf "$STAGE_DEST" "$BACKUP_APP"
+
+        # 3. Copy staged bundle onto the same volume for an atomic rename swap
+        /usr/bin/ditto "$STAGED_APP" "$STAGE_DEST"
+        /usr/bin/xattr -dr com.apple.quarantine "$STAGE_DEST" 2>/dev/null || true
+
+        # 4. Re-verify signature right before swapping
+        if ! /usr/bin/codesign --verify --deep --strict "$STAGE_DEST" 2>/dev/null; then
+            echo "Codesign verification failed on staged app"
+            rm -rf "$STAGE_DEST"
+            /usr/bin/open "$TARGET_APP" 2>/dev/null || true
+            exit 1
+        fi
+
+        # 5. Atomic swap with rollback on failure
+        if [ -e "$TARGET_APP" ]; then
+            mv "$TARGET_APP" "$BACKUP_APP"
+        fi
+
+        if mv "$STAGE_DEST" "$TARGET_APP"; then
+            rm -rf "$BACKUP_APP"
+            rm -rf "$CLEANUP_DIR" 2>/dev/null || true
+        else
+            if [ -e "$BACKUP_APP" ]; then
+                mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+            fi
+            rm -rf "$STAGE_DEST" 2>/dev/null || true
+            /usr/bin/open "$TARGET_APP" 2>/dev/null || true
+            exit 1
+        fi
+
+        # 6. Notify LaunchServices of updated bundle and relaunch
+        touch "$TARGET_APP" 2>/dev/null || true
+        sleep 0.3
+        /usr/bin/open "$TARGET_APP"
+        """
+
+        try script.write(to: scriptURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
+
+        // Fork a detached background process via nohup so it survives Palm's exit and gets adopted by launchd.
+        let launcher = Process()
+        launcher.executableURL = URL(fileURLWithPath: "/bin/sh")
+        launcher.arguments = [
+            "-c",
+            #"nohup /bin/sh "$1" "$2" "$3" "$4" "$5" "$6" </dev/null >"$7" 2>&1 &"#,
+            "_",
+            scriptURL.path,
+            String(parentPID),
+            String(serverPID),
+            stagedAppURL.path,
+            targetAppURL.path,
+            cleanupDirURL.path,
+            logURL.path,
+        ]
+        launcher.standardInput = FileHandle.nullDevice
+        launcher.standardOutput = FileHandle.nullDevice
+        launcher.standardError = FileHandle.nullDevice
+        try launcher.run()
+        launcher.waitUntilExit()
+
+        guard launcher.terminationStatus == 0 else {
+            try? fm.removeItem(at: scriptURL)
+            throw NSError(
+                domain: "PalmUpdate",
+                code: 20,
+                userInfo: [NSLocalizedDescriptionKey: "后台更新脚本启动失败（退出码 \(launcher.terminationStatus)）"]
+            )
+        }
+    }
+
+    private nonisolated static func runProcess(
+        _ executable: String,
+        arguments: [String]
+    ) throws -> (status: Int32, stderr: String) {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: executable)
+        proc.arguments = arguments
+        proc.standardInput = FileHandle.nullDevice
+        proc.standardOutput = FileHandle.nullDevice
+        let errPipe = Pipe()
+        proc.standardError = errPipe
+        try proc.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        let errText = String(data: errData, encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (proc.terminationStatus, errText)
     }
 
     // MARK: - Networking & Parsing

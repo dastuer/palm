@@ -102,7 +102,7 @@ struct SettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                Toggle("启动时自动检查更新", isOn: $autoCheckUpdates)
+                Toggle("自动检查并下载更新", isOn: $autoCheckUpdates)
                     .onChange(of: autoCheckUpdates) { next in
                         if loaded {
                             model.updateChannelSettings(
@@ -112,6 +112,10 @@ struct SettingsView: View {
                             )
                         }
                     }
+
+                Text("发现新版本后自动在后台下载并校验，完成后提示安装并重启")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
 
                 TextField(
                     "自定义更新源",
@@ -165,6 +169,12 @@ struct SettingsView: View {
                 if case .checking = model.updater.state {
                     ProgressView()
                         .controlSize(.small)
+                } else if case .preparing = model.updater.state {
+                    ProgressView()
+                        .controlSize(.small)
+                } else if case .installing = model.updater.state {
+                    ProgressView()
+                        .controlSize(.small)
                 } else {
                     Button("检查更新") {
                         model.updateChannelSettings(
@@ -180,11 +190,15 @@ struct SettingsView: View {
 
             switch model.updater.state {
             case .available(let info):
-                releaseDetailCard(info: info, progress: nil, downloadedURL: nil)
-            case .downloading(let info, let progress):
-                releaseDetailCard(info: info, progress: progress, downloadedURL: nil)
-            case .downloaded(let info, let fileURL):
-                releaseDetailCard(info: info, progress: nil, downloadedURL: fileURL)
+                releaseDetailCard(info: info, state: model.updater.state)
+            case .downloading(let info, _):
+                releaseDetailCard(info: info, state: model.updater.state)
+            case .preparing(let info):
+                releaseDetailCard(info: info, state: model.updater.state)
+            case .readyToInstall(let info, _, _, _, _):
+                releaseDetailCard(info: info, state: model.updater.state)
+            case .installing(let info):
+                releaseDetailCard(info: info, state: model.updater.state)
             default:
                 EmptyView()
             }
@@ -206,9 +220,15 @@ struct SettingsView: View {
         case .available(let info):
             return "发现新版本 v\(info.version)\(info.prerelease ? "（预览版）" : "")"
         case .downloading(let info, let progress):
-            return "正在下载 v\(info.version)（\(Int(progress * 100))%）"
-        case .downloaded(let info, _):
-            return "v\(info.version) 安装包已下载至「下载」目录"
+            return "正在后台下载 v\(info.version)（\(Int(progress * 100))%）"
+        case .preparing(let info):
+            return "正在解压并校验 v\(info.version) 安装包…"
+        case .readyToInstall(let info, _, _, let canSelfInstall, _):
+            return canSelfInstall
+                ? "v\(info.version) 已下载并校验完成，可立即安装并重启"
+                : "v\(info.version) 安装包已下载完成"
+        case .installing(let info):
+            return "正在安装 v\(info.version) 并重启 Palm…"
         case .failed(let msg):
             return msg
         }
@@ -216,14 +236,14 @@ struct SettingsView: View {
 
     private var updateSummaryColor: Color {
         switch model.updater.state {
-        case .available, .downloading: return .blue
-        case .downloaded, .upToDate: return .green
+        case .available, .downloading, .preparing: return .blue
+        case .readyToInstall, .installing, .upToDate: return .green
         case .failed: return .red
         default: return .secondary
         }
     }
 
-    private func releaseDetailCard(info: ReleaseInfo, progress: Double?, downloadedURL: URL?) -> some View {
+    private func releaseDetailCard(info: ReleaseInfo, state: UpdateState) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 Text("Palm v\(info.version)")
@@ -257,7 +277,8 @@ struct SettingsView: View {
                 .background(Color.primary.opacity(0.04), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
             }
 
-            if let progress {
+            switch state {
+            case .downloading(_, let progress):
                 HStack(spacing: 8) {
                     ProgressView(value: progress)
                     Button("取消") {
@@ -265,16 +286,40 @@ struct SettingsView: View {
                     }
                     .controlSize(.small)
                 }
-            } else if let downloadedURL {
+
+            case .preparing:
                 HStack(spacing: 8) {
-                    Button("打开安装包") {
-                        model.updater.openDownloadedFile(downloadedURL)
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在解压并验证代码签名…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+            case .readyToInstall(_, _, let archiveURL, let canSelfInstall, let hint):
+                if !canSelfInstall, let hint, !hint.isEmpty {
+                    Text(hint)
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack(spacing: 8) {
+                    if canSelfInstall {
+                        Button("立即安装并重启") {
+                            model.installReadyUpdate()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else {
+                        Button("打开安装包") {
+                            model.updater.openDownloadedFile(archiveURL)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
 
                     Button("在访达中显示") {
-                        model.updater.revealDownloadedFile(downloadedURL)
+                        model.updater.revealDownloadedFile(archiveURL)
                     }
                     .controlSize(.small)
 
@@ -286,11 +331,21 @@ struct SettingsView: View {
                     .buttonStyle(.link)
                     .controlSize(.small)
                 }
-            } else {
+
+            case .installing:
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("正在替换应用并重新启动，请稍候…")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+            default:
                 HStack(spacing: 8) {
                     if info.downloadURL != nil {
-                        Button("下载安装包") {
-                            model.updater.downloadUpdate(info)
+                        Button("下载更新") {
+                            model.downloadUpdate(info)
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)

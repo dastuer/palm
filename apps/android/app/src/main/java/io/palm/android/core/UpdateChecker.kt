@@ -10,8 +10,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -22,6 +25,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
 import java.util.concurrent.TimeUnit
@@ -293,14 +297,20 @@ class UpdateManager(
     private val _state = MutableStateFlow<UpdateUiState>(UpdateUiState.Idle)
     val state: StateFlow<UpdateUiState> = _state.asStateFlow()
 
+    private val _readyToPrompt = MutableSharedFlow<ReleaseInfo>(extraBufferCapacity = 1)
+    val readyToPrompt: SharedFlow<ReleaseInfo> = _readyToPrompt.asSharedFlow()
+
     @Volatile
     private var activeDownloadCall: Call? = null
     private var activeDownloadJob: Job? = null
     private var hasRunStartupCheck = false
+    @Volatile
+    private var lastAutoPromptedVersion: String? = null
 
     fun checkOnStartupIfDue() {
         if (hasRunStartupCheck) return
         hasRunStartupCheck = true
+        scope.launch { cleanupObsoleteApks() }
         val prefs = store.prefs.value
         if (!prefs.autoCheckUpdates) return
         val now = System.currentTimeMillis()
@@ -346,8 +356,22 @@ class UpdateManager(
                     if (manual && prefs.ignoredUpdateVersion == best.version) {
                         store.updatePrefs { it.copy(ignoredUpdateVersion = "") }
                     }
-                    _state.value = UpdateUiState.Available(best)
-                    onFoundNew?.invoke(best)
+                    if (!manual && prefs.ignoredUpdateVersion == best.version) {
+                        _state.value = UpdateUiState.Available(best)
+                        return@launch
+                    }
+
+                    // Automatically download the APK once a newer release is found;
+                    // prompt the user to confirm installation when download completes.
+                    if (best.downloadUrl != null) {
+                        downloadUpdate(best, triggeredManually = manual)
+                        if (manual) {
+                            onFoundNew?.invoke(best)
+                        }
+                    } else {
+                        _state.value = UpdateUiState.Available(best)
+                        onFoundNew?.invoke(best)
+                    }
                 } else {
                     _state.value = UpdateUiState.UpToDate(best.version, now)
                 }
@@ -361,20 +385,32 @@ class UpdateManager(
         }
     }
 
-    fun downloadUpdate(info: ReleaseInfo, onReady: (File) -> Unit) {
+    fun downloadUpdate(
+        info: ReleaseInfo,
+        triggeredManually: Boolean = true,
+        onReady: ((File) -> Unit)? = null,
+    ) {
         val url = info.downloadUrl ?: return
         cancelDownload()
 
         val updatesDir = File(appContext.cacheDir, "updates").apply { mkdirs() }
-        // Clean up any previous cached APKs to avoid filling cache.
-        updatesDir.listFiles()?.forEach { it.delete() }
-
         val rawName = info.assetName?.substringAfterLast('/')?.substringAfterLast('\\')
             ?.replace(Regex("[^A-Za-z0-9._-]"), "_")
             ?.takeIf { it.endsWith(".apk", ignoreCase = true) }
             ?: "palm-v${info.version}-android.apk"
         val partFile = File(updatesDir, "$rawName.part")
         val targetFile = File(updatesDir, rawName)
+
+        // Reuse already downloaded and valid cached APK if present.
+        if (isValidCachedApk(targetFile, info.assetSize)) {
+            _state.value = UpdateUiState.ReadyToInstall(info, targetFile)
+            emitPromptIfNeeded(info, force = triggeredManually)
+            onReady?.invoke(targetFile)
+            return
+        }
+
+        // Clean up any previous cached APKs to avoid filling cache.
+        updatesDir.listFiles()?.forEach { it.delete() }
 
         _state.value = UpdateUiState.Downloading(info, 0f, 0L, info.assetSize ?: -1L)
 
@@ -419,12 +455,17 @@ class UpdateManager(
                         return@launch
                     }
 
+                    if (!hasZipHeader(partFile)) {
+                        throw IOException("下载的安装包格式无效")
+                    }
+
                     if (targetFile.exists()) targetFile.delete()
                     if (!partFile.renameTo(targetFile)) {
                         throw IOException("保存安装包文件失败")
                     }
                     _state.value = UpdateUiState.ReadyToInstall(info, targetFile)
-                    onReady(targetFile)
+                    emitPromptIfNeeded(info, force = triggeredManually)
+                    onReady?.invoke(targetFile)
                 }
             } catch (e: CancellationException) {
                 partFile.delete()
@@ -434,13 +475,55 @@ class UpdateManager(
                 partFile.delete()
                 if (activeDownloadCall?.isCanceled() == true) {
                     _state.value = UpdateUiState.Available(info)
-                } else {
+                } else if (triggeredManually) {
                     _state.value = UpdateUiState.Error("下载失败：${e.message ?: "网络异常"}")
+                } else {
+                    _state.value = UpdateUiState.Available(info)
                 }
             } finally {
                 activeDownloadCall = null
             }
         }
+    }
+
+    private fun emitPromptIfNeeded(info: ReleaseInfo, force: Boolean) {
+        if (!force && store.prefs.value.ignoredUpdateVersion == info.version) return
+        if (!force && lastAutoPromptedVersion == info.version) return
+        lastAutoPromptedVersion = info.version
+        _readyToPrompt.tryEmit(info)
+    }
+
+    private fun cleanupObsoleteApks() {
+        val updatesDir = File(appContext.cacheDir, "updates")
+        val curSV = SemVer.parse(BuildConfig.VERSION_NAME) ?: return
+        updatesDir.listFiles()?.forEach { file ->
+            if (file.name.endsWith(".part")) {
+                file.delete()
+                return@forEach
+            }
+            val verToken = Regex("""v(\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)""", RegexOption.IGNORE_CASE)
+                .find(file.name)?.groupValues?.getOrNull(1)
+            val fileSV = verToken?.let { SemVer.parse(it) }
+            if (fileSV == null || fileSV <= curSV) {
+                file.delete()
+            }
+        }
+    }
+
+    private fun isValidCachedApk(file: File, expectedSize: Long?): Boolean {
+        if (!file.exists() || !file.isFile || file.length() <= 0L) return false
+        if (expectedSize != null && expectedSize > 0L && file.length() != expectedSize) return false
+        return hasZipHeader(file)
+    }
+
+    private fun hasZipHeader(file: File): Boolean {
+        if (!file.exists() || file.length() < 4L) return false
+        return runCatching {
+            FileInputStream(file).use { fis ->
+                val header = ByteArray(2)
+                fis.read(header) == 2 && header[0] == 0x50.toByte() && header[1] == 0x4B.toByte()
+            }
+        }.getOrDefault(false)
     }
 
     fun cancelDownload() {

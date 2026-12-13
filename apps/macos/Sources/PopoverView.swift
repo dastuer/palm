@@ -35,6 +35,7 @@ struct PopoverView: View {
     @ObservedObject var model: ServerModel
     @ObservedObject var layoutState: PopoverLayoutState
     var onOpenSettings: () -> Void
+    var onOpenUpdatePrompt: () -> Void
     var onHeightChange: (CGFloat) -> Void
 
     @State private var showQR: Bool = false
@@ -305,49 +306,119 @@ struct PopoverView: View {
     }
 
     private func updateAvailableBanner(_ release: ReleaseInfo) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: "arrow.down.circle.fill")
-                .font(.system(size: 15))
-                .foregroundStyle(.blue)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text("发现新版本 v\(release.version)")
-                        .font(.system(size: 12.5, weight: .semibold))
-                    if release.prerelease {
-                        Text("预览版")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.blue)
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.blue.opacity(0.14), in: Capsule())
-                    }
-                }
-                Text("当前 v\(model.currentVersion) · \(model.updater.channel.label)渠道")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
-            }
-            Spacer()
-            Button("查看") {
-                onOpenSettings()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.mini)
+        let state = model.updater.state
+        let isReady: Bool
+        let accent: Color
+        let iconName: String
+        let titleText: String
+        let subtitleText: String
 
-            Button {
-                model.updater.ignoreVersion(release.version)
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(.secondary)
+        switch state {
+        case .downloading(_, let progress):
+            isReady = false
+            accent = .blue
+            iconName = "arrow.down.circle.fill"
+            titleText = "正在下载 v\(release.version)（\(Int(progress * 100))%）"
+            subtitleText = "下载完成后将提示安装并重启"
+        case .preparing:
+            isReady = false
+            accent = .blue
+            iconName = "checkmark.shield.fill"
+            titleText = "正在校验 v\(release.version)…"
+            subtitleText = "即将准备就绪"
+        case .readyToInstall(_, _, _, let canSelfInstall, _):
+            isReady = true
+            accent = .green
+            iconName = "arrow.down.circle.fill"
+            titleText = "新版本 v\(release.version) 已下载完成"
+            subtitleText = canSelfInstall ? "点击安装并重启 Palm" : "点击查看安装方式"
+        case .installing:
+            isReady = false
+            accent = .green
+            iconName = "arrow.triangle.2.circlepath.circle.fill"
+            titleText = "正在安装 v\(release.version)…"
+            subtitleText = "即将自动重启 Palm"
+        default:
+            isReady = false
+            accent = .blue
+            iconName = "arrow.down.circle.fill"
+            titleText = "发现新版本 v\(release.version)"
+            subtitleText = "当前 v\(model.currentVersion) · \(model.updater.channel.label)渠道"
+        }
+
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: iconName)
+                    .font(.system(size: 15))
+                    .foregroundStyle(accent)
+                VStack(alignment: .leading, spacing: 1) {
+                    HStack(spacing: 5) {
+                        Text(titleText)
+                            .font(.system(size: 12.5, weight: .semibold))
+                        if release.prerelease {
+                            Text("预览版")
+                                .font(.system(size: 9.5, weight: .semibold))
+                                .foregroundStyle(.blue)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.blue.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text(subtitleText)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+
+                if isReady {
+                    Button("安装") {
+                        onOpenUpdatePrompt()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.mini)
+                } else if case .downloading = state {
+                    Button("查看") {
+                        onOpenSettings()
+                    }
+                    .controlSize(.mini)
+                } else if case .preparing = state {
+                    ProgressView().controlSize(.mini)
+                } else if case .installing = state {
+                    ProgressView().controlSize(.mini)
+                } else {
+                    Button("下载") {
+                        model.downloadUpdate(release)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.mini)
+                }
+
+                if case .installing = state {
+                    EmptyView()
+                } else {
+                    Button {
+                        model.updater.ignoreVersion(release.version)
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("忽略此版本提示")
+                }
             }
-            .buttonStyle(.plain)
-            .help("忽略此版本提示")
+
+            if case .downloading(_, let progress) = state {
+                ProgressView(value: progress)
+                    .progressViewStyle(.linear)
+            }
         }
         .padding(10)
-        .background(Color.blue.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(accent.opacity(0.09), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color.blue.opacity(0.24), lineWidth: 1)
+                .strokeBorder(accent.opacity(0.24), lineWidth: 1)
         )
     }
 
@@ -614,16 +685,49 @@ struct PopoverView: View {
             Spacer()
 
             Button {
-                onOpenSettings()
-                model.checkForUpdates(manual: true)
+                switch model.updater.state {
+                case .readyToInstall:
+                    onOpenUpdatePrompt()
+                case .downloading, .preparing:
+                    onOpenSettings()
+                default:
+                    onOpenSettings()
+                    model.checkForUpdates(manual: true)
+                }
             } label: {
-                if case .checking = model.updater.state {
+                switch model.updater.state {
+                case .checking:
                     HStack(spacing: 4) {
                         ProgressView().controlSize(.mini)
                         Text("检查中…")
                             .font(.system(size: 12))
                     }
-                } else {
+                case .downloading(_, let progress):
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("下载 \(Int(progress * 100))%")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.blue)
+                    }
+                case .preparing:
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("校验中…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.blue)
+                    }
+                case .readyToInstall:
+                    Text("安装更新")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.green)
+                case .installing:
+                    HStack(spacing: 4) {
+                        ProgressView().controlSize(.mini)
+                        Text("安装中…")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.green)
+                    }
+                default:
                     Text(model.updater.hasUnignoredUpdate ? "有新版本" : "检查更新")
                         .font(.system(size: 12.5))
                         .foregroundStyle(model.updater.hasUnignoredUpdate ? Color.blue : Color.secondary)

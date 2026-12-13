@@ -64,7 +64,7 @@ fun UpdateDialog(
     val apkFile = (state as? UpdateUiState.ReadyToInstall)?.apkFile
 
     AlertDialog(
-        onDismissRequest = { if (!isDownloading) onDismiss() },
+        onDismissRequest = onDismiss,
         containerColor = p.surface,
         titleContentColor = p.textPrimary,
         textContentColor = p.textSecondary,
@@ -73,8 +73,13 @@ fun UpdateDialog(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
+                val titleText = when {
+                    apkFile != null -> "是否安装 Palm v${info.version}？"
+                    isDownloading -> "正在下载 v${info.version}"
+                    else -> "发现新版本 v${info.version}"
+                }
                 Text(
-                    text = "发现新版本 v${info.version}",
+                    text = titleText,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = p.textPrimary,
@@ -164,6 +169,11 @@ fun UpdateDialog(
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     when {
                         isDownloading -> {
+                            Text(
+                                text = "下载完成后将提示您确认安装，可切至后台继续使用。",
+                                fontSize = 12.sp,
+                                color = p.textSecondary,
+                            )
                             OutlinedButton(
                                 onClick = onCancelDownload,
                                 modifier = Modifier.fillMaxWidth(),
@@ -172,12 +182,17 @@ fun UpdateDialog(
                             }
                         }
                         apkFile != null -> {
+                            Text(
+                                text = "安装包已自动下载完成，确认后将启动系统安装器完成更新。",
+                                fontSize = 12.sp,
+                                color = p.success,
+                            )
                             Button(
                                 onClick = { onInstallApk(apkFile) },
                                 modifier = Modifier.fillMaxWidth(),
                                 colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = Color.White),
                             ) {
-                                Text("立即安装 APK")
+                                Text("立即安装")
                             }
                             OutlinedButton(
                                 onClick = { onOpenBrowser(info.htmlUrl) },
@@ -193,7 +208,7 @@ fun UpdateDialog(
                                     modifier = Modifier.fillMaxWidth(),
                                     colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = Color.White),
                                 ) {
-                                    Text("下载并安装")
+                                    Text("下载安装包")
                                 }
                             }
                             OutlinedButton(
@@ -208,14 +223,12 @@ fun UpdateDialog(
             }
         },
         confirmButton = {
-            if (!isDownloading) {
-                TextButton(onClick = onDismiss) {
-                    Text("稍后", color = p.textSecondary)
-                }
+            TextButton(onClick = onDismiss) {
+                Text(if (isDownloading) "后台下载" else "稍后", color = p.textSecondary)
             }
         },
         dismissButton = {
-            if (!isDownloading && apkFile == null) {
+            if (!isDownloading) {
                 TextButton(onClick = {
                     onIgnoreVersion(info.version)
                     onDismiss()

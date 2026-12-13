@@ -245,8 +245,8 @@ fun SettingsScreen(
                 )
                 SettingsDivider()
                 SwitchRow(
-                    title = "启动时自动检查更新",
-                    subtitle = "联网启动时静默检查新版本（每 12 小时最多一次）",
+                    title = "自动检查并下载更新",
+                    subtitle = "发现新版本后自动在后台下载，完成后提示安装",
                     checked = prefs.autoCheckUpdates,
                     onChecked = { v -> onUpdatePrefs { it.copy(autoCheckUpdates = v) } },
                 )

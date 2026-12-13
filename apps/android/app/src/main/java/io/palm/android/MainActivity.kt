@@ -127,6 +127,11 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(Unit) {
                 updateManager.checkOnStartupIfDue()
             }
+            LaunchedEffect(Unit) {
+                updateManager.readyToPrompt.collect {
+                    showUpdateDialog = true
+                }
+            }
 
             val isConnected = connState.phase is ConnPhase.Connected
             val isIdle = connState.phase is ConnPhase.Idle
@@ -309,17 +314,7 @@ class MainActivity : ComponentActivity() {
                         state = updateState,
                         channel = prefs.updateChannel,
                         onDownload = { info ->
-                            updateManager.downloadUpdate(info) { apkFile ->
-                                runOnUiThread {
-                                    if (!updateManager.installApk(this@MainActivity, apkFile)) {
-                                        Toast.makeText(
-                                            this@MainActivity,
-                                            "无法拉起安装器，请改用浏览器下载",
-                                            Toast.LENGTH_SHORT,
-                                        ).show()
-                                    }
-                                }
-                            }
+                            updateManager.downloadUpdate(info, triggeredManually = true)
                         },
                         onCancelDownload = { updateManager.cancelDownload() },
                         onInstallApk = { apkFile ->

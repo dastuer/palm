@@ -92,9 +92,23 @@ final class ServerModel: ObservableObject {
 
     private func startDaemonIfNeeded() {
         // Check if an existing daemon is already answering on the UDS socket.
-        if (try? client.request(method: "GET", path: "/admin/status")) != nil {
-            isStarting = false
-            return
+        if let data = try? client.request(method: "GET", path: "/admin/status") {
+            let isPackagedApp = Bundle.main.bundleURL.pathExtension.lowercased() == "app"
+            if isPackagedApp,
+               let snap = try? JSONDecoder().decode(AdminSnapshot.self, from: data),
+               snap.version != updater.bundleVersion {
+                // After an in-place app update, replace any stale palm-server daemon from an older version.
+                _ = try? client.request(method: "POST", path: "/admin/shutdown")
+                for _ in 0..<15 {
+                    Thread.sleep(forTimeInterval: 0.1)
+                    if (try? client.request(method: "GET", path: "/admin/status")) == nil {
+                        break
+                    }
+                }
+            } else {
+                isStarting = false
+                return
+            }
         }
         guard let bin = locateServerBinary() else {
             lastError = "未找到 palm-server 核心程序，请先运行 build-macos.sh 构建"
@@ -173,7 +187,11 @@ final class ServerModel: ObservableObject {
                 autoCheck: snap.auto_check_updates,
                 source: snap.update_source
             )
+            updater.cleanupObsoleteUpdates(currentVersion: snap.version)
             updater.checkOnStartupIfDue(currentVersion: snap.version)
+            updater.startPeriodicAutoChecks { [weak self] in
+                self?.currentVersion ?? ""
+            }
         }
     }
 
@@ -181,8 +199,25 @@ final class ServerModel: ObservableObject {
         snapshot?.version ?? updater.bundleVersion
     }
 
+    var serverPID: Int32 {
+        if let proc = serverProcess, proc.isRunning {
+            return proc.processIdentifier
+        }
+        return 0
+    }
+
     func checkForUpdates(manual: Bool = true) {
         updater.checkForUpdates(currentVersion: currentVersion, manual: manual)
+    }
+
+    func downloadUpdate(_ info: ReleaseInfo) {
+        updater.downloadUpdate(info, currentVersion: currentVersion)
+    }
+
+    func installReadyUpdate() {
+        updater.installPreparedUpdate(serverPID: serverPID) { [weak self] in
+            self?.shutdownAndQuit()
+        }
     }
 
     func updateChannelSettings(channel: UpdateChannel, autoCheck: Bool, source: String) {

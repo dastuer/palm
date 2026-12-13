@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var popover: NSPopover!
     private var hostingController: NSHostingController<PopoverView>!
     private var settingsWindow: NSWindow?
+    private var updateWindow: NSWindow?
     private var cancellables: Set<AnyCancellable> = []
     private var globalClickMonitor: Any?
     private var localEventMonitor: Any?
@@ -28,15 +29,87 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Pure menu bar companion by default (no Dock clutter).
         NSApp.setActivationPolicy(.accessory)
+        setupMainMenu()
+
+        model.updater.onReadyToPrompt = { [weak self] _ in
+            self?.openUpdatePromptWindow()
+        }
 
         setupStatusItem()
         setupPopover()
         observeStatusSymbol()
     }
 
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        false
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag && !popover.isShown {
+            togglePopover(nil)
+        }
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         removeDismissMonitors()
         model.cleanupOnExit()
+    }
+
+    // MARK: - Main Menu (Standard Shortcuts for TextFields & Windows)
+
+    private func setupMainMenu() {
+        let mainMenu = NSMenu()
+
+        let appMenuItem = NSMenuItem()
+        mainMenu.addItem(appMenuItem)
+        let appMenu = NSMenu(title: "Palm")
+        let prefsItem = NSMenuItem(
+            title: "偏好设置…",
+            action: #selector(openSettingsFromMenu(_:)),
+            keyEquivalent: ","
+        )
+        prefsItem.target = self
+        appMenu.addItem(prefsItem)
+        appMenu.addItem(.separator())
+        let quitItem = NSMenuItem(
+            title: "退出 Palm",
+            action: #selector(quitFromMenu(_:)),
+            keyEquivalent: "q"
+        )
+        quitItem.target = self
+        appMenu.addItem(quitItem)
+        appMenuItem.submenu = appMenu
+
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "编辑")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        let redoItem = NSMenuItem(title: "重做", action: Selector(("redo:")), keyEquivalent: "Z")
+        redoItem.keyEquivalentModifierMask = [.command, .shift]
+        editMenu.addItem(redoItem)
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+
+        let windowMenuItem = NSMenuItem()
+        mainMenu.addItem(windowMenuItem)
+        let windowMenu = NSMenu(title: "窗口")
+        windowMenu.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        windowMenuItem.submenu = windowMenu
+
+        NSApp.mainMenu = mainMenu
+    }
+
+    @objc private func openSettingsFromMenu(_ sender: AnyObject?) {
+        openSettingsWindow()
+    }
+
+    @objc private func quitFromMenu(_ sender: AnyObject?) {
+        model.shutdownAndQuit()
     }
 
     // MARK: - Status Item & Popover Setup
@@ -56,6 +129,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             layoutState: layoutState,
             onOpenSettings: { [weak self] in
                 self?.openSettingsWindow()
+            },
+            onOpenUpdatePrompt: { [weak self] in
+                self?.openUpdatePromptWindow()
             },
             onHeightChange: { [weak self] height in
                 self?.applyPopoverHeight(height)
@@ -167,8 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             if (event.type == .leftMouseDown || event.type == .rightMouseDown),
                let win = event.window,
-               let settingsWin = self.settingsWindow,
-               win === settingsWin {
+               (win === self.settingsWindow || win === self.updateWindow) {
                 self.popover.performClose(nil)
             }
             return event
@@ -221,15 +296,45 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         NSApp.activate(ignoringOtherApps: true)
         settingsWindow?.makeKeyAndOrderFront(nil)
     }
+
+    // MARK: - Update Confirmation Window
+
+    private func openUpdatePromptWindow() {
+        popover.performClose(nil)
+
+        if updateWindow == nil {
+            let controller = NSHostingController(
+                rootView: UpdatePromptView(
+                    model: model,
+                    onClose: { [weak self] in
+                        self?.updateWindow?.close()
+                    }
+                )
+            )
+            let win = NSWindow(contentViewController: controller)
+            win.title = "Palm 软件更新"
+            win.styleMask = [.titled, .closable]
+            win.isReleasedWhenClosed = false
+            win.center()
+            updateWindow = win
+        }
+
+        NSApp.activate(ignoringOtherApps: true)
+        updateWindow?.makeKeyAndOrderFront(nil)
+        updateWindow?.orderFrontRegardless()
+    }
 }
 
 @main
-struct PalmApp: App {
-    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-
-    var body: some Scene {
-        Settings {
-            EmptyView()
+enum PalmLauncher {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = AppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) {
+            app.run()
         }
     }
 }
