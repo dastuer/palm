@@ -40,12 +40,16 @@ pub struct ActiveSession {
     pub conn_id: u64,
     pub device_id: String,
     pub device_name: String,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub platform: String,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub connected_at: u64,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub rtt_ms: Arc<AtomicU32>,
     pub kick_tx: Option<oneshot::Sender<&'static str>>,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveSessionView {
     pub device_id: String,
@@ -55,6 +59,7 @@ pub struct ActiveSessionView {
     pub rtt_ms: u32,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
 pub struct PairedDeviceView {
     pub device_id: String,
@@ -65,6 +70,7 @@ pub struct PairedDeviceView {
     pub connected: bool,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminSnapshot {
     pub version: &'static str,
@@ -92,6 +98,7 @@ pub struct Hub {
     pub cfg: RwLock<Config>,
     pub security: Security,
     pub backend: tokio::sync::Mutex<Box<dyn InputBackend>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub mdns: Mutex<Option<MdnsHandle>>,
     pub active: tokio::sync::Mutex<Option<ActiveSession>>,
     /// Active authenticated UDP pointer channel (zero HoL blocking on Wi-Fi).
@@ -282,6 +289,7 @@ impl Hub {
     }
 
     /// Kick active session (if matching optional `only_device_id`, or any active session if `None`).
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub async fn kick_active(&self, only_device_id: Option<&str>, reason: &'static str) -> bool {
         let kicked = {
             let mut guard = self.active.lock().await;
@@ -312,6 +320,7 @@ impl Hub {
         kicked
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub async fn snapshot(&self, override_ip: Option<&str>) -> AdminSnapshot {
         let cfg = self.cfg.read().unwrap().clone();
         let lan_ips = enumerate_lan_ips();

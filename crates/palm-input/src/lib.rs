@@ -4,6 +4,10 @@ use palm_protocol::{ButtonAction, MediaAction, MediaState, ModifierState, MouseB
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+#[cfg(target_os = "windows")]
+pub mod windows;
+#[cfg(target_os = "linux")]
+pub mod linux;
 pub mod stub;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -133,7 +137,13 @@ pub fn create_backend() -> Box<dyn InputBackend> {
     #[cfg(target_os = "macos")]
     return Box::new(macos::MacBackend::new());
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    return Box::new(windows::WindowsBackend::new());
+
+    #[cfg(target_os = "linux")]
+    return linux::create_backend();
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     return Box::new(stub::StubBackend);
 }
 

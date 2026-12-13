@@ -2,6 +2,7 @@
 //!
 //! Runs either standalone in a terminal or supervised by the native macOS SwiftUI MenuBar app.
 
+#[cfg(unix)]
 mod admin;
 mod config;
 mod http;
@@ -13,11 +14,16 @@ mod ws;
 #[cfg(test)]
 mod tests;
 
+use std::collections::HashSet;
+use std::io::BufRead;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::config::{default_config_path, default_socket_path, Config};
+#[cfg(unix)]
+use crate::config::default_socket_path;
+use crate::config::{default_config_path, Config};
 use crate::hub::Hub;
 use crate::network::{pair_uri, primary_lan_ip, print_terminal_qr, MdnsHandle};
 
@@ -87,7 +93,10 @@ async fn main() -> anyhow::Result<()> {
 
     let args = parse_args();
     let cfg_path = args.config.unwrap_or_else(default_config_path);
+    #[cfg(unix)]
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
+    #[cfg(not(unix))]
+    let _ = &args.socket;
     let cfg = Config::load_or_create(&cfg_path)?;
     let port = args.port.unwrap_or(cfg.server.port);
 
@@ -136,13 +145,30 @@ async fn main() -> anyhow::Result<()> {
         let token = hub.security.current_or_rotate_token();
         let uri = pair_uri(&ip, port, &token, &cfg.server.id, &cfg.server.name);
         println!("\nPalm Server v{VERSION} (Protocol v{})", palm_protocol::PROTOCOL_VERSION);
-        println!("  电脑名称: {}", cfg.server.name);
+        println!("  电脑名称: {} ({})", cfg.server.name, std::env::consts::OS);
         println!("  局域网地址: {ip}:{port}");
-        println!("  输入权限: {}", if trusted { "已授权" } else { "未授权（请在系统设置 → 隐私与安全性 → 辅助功能中勾选）" });
+        println!("  配置文件: {}", cfg_path.display());
+        #[cfg(target_os = "macos")]
+        println!(
+            "  输入权限: {}",
+            if trusted {
+                "已授权"
+            } else {
+                "未授权（请在系统设置 → 隐私与安全性 → 辅助功能中勾选）"
+            }
+        );
+        #[cfg(target_os = "windows")]
+        let _ = trusted;
+        #[cfg(target_os = "linux")]
+        let _ = trusted;
+        #[cfg(unix)]
         println!("  管理通道: {}", socket_path.display());
-        println!("\n使用 Palm App 扫码配对（或打开 App 自动发现）：\n");
+        println!("\n使用 Palm App 扫码配对（或打开 App 自动发现后在此终端按 y 确认）：\n");
         print_terminal_qr(&uri);
-        println!("  {uri}\n");
+        println!("  {uri}");
+        println!("  终端指令: y 同意配对 | n 拒绝配对 | qr 刷新二维码\n");
+
+        spawn_terminal_pair_helper(hub.clone());
     }
 
     // 1) Local owner-only Unix Domain Socket admin server
@@ -269,4 +295,104 @@ async fn wait_shutdown_signal() {
         _ = ctrl_c => {},
         _ = term => {},
     }
+}
+
+/// Interactive terminal helper for standalone Windows / Linux / CLI runs:
+/// - Announces incoming LAN pairing requests with their 6-digit verification code.
+/// - Accepts `y` (approve), `n` (reject), and `qr` (rotate & print QR) from stdin.
+fn spawn_terminal_pair_helper(hub: Arc<Hub>) {
+    let hub_watch = hub.clone();
+    tokio::spawn(async move {
+        let mut admin_rx = hub_watch.admin_tx.subscribe();
+        let mut shutdown_rx = hub_watch.shutdown_tx.subscribe();
+        let mut announced: HashSet<String> = HashSet::new();
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.recv() => break,
+                res = admin_rx.recv() => {
+                    if matches!(res, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        break;
+                    }
+                    let pending = hub_watch.security.list_pending();
+                    let active_ids: HashSet<String> =
+                        pending.iter().map(|p| p.request_id.clone()).collect();
+                    announced.retain(|id| active_ids.contains(id));
+                    for p in pending {
+                        if announced.insert(p.request_id.clone()) {
+                            let code = if p.code.len() == 6 {
+                                format!("{} {}", &p.code[..3], &p.code[3..])
+                            } else {
+                                p.code.clone()
+                            };
+                            println!(
+                                "\n🔔 收到配对请求: 「{}」({})  验证码: [{}]",
+                                p.device_name, p.platform, code
+                            );
+                            println!("   输入 y 回车允许连接，输入 n 回车拒绝（或在手机上输入此验证码）\n");
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let _ = std::thread::Builder::new()
+        .name("palm-tty".into())
+        .spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines() {
+                let Ok(line) = line else { break };
+                let cmd = line.trim().to_ascii_lowercase();
+                if cmd.is_empty() {
+                    continue;
+                }
+                match cmd.as_str() {
+                    "y" | "yes" => {
+                        let pending = hub.security.list_pending();
+                        if let Some(req) = pending.into_iter().max_by_key(|p| p.expires_in_secs) {
+                            let approved = {
+                                let mut cfg = hub.cfg.write().unwrap();
+                                hub.security.approve_request(&mut cfg, &req.request_id)
+                            };
+                            hub.notify_admin();
+                            if let Some(dev) = approved {
+                                println!("✅ 已允许「{}」配对并连接。", dev.name);
+                            } else {
+                                println!("⚠️  配对请求已过期。");
+                            }
+                        } else {
+                            println!("当前没有待确认的配对请求。");
+                        }
+                    }
+                    "n" | "no" => {
+                        let pending = hub.security.list_pending();
+                        if let Some(req) = pending.into_iter().max_by_key(|p| p.expires_in_secs) {
+                            let ok = hub.security.reject_request(&req.request_id);
+                            hub.notify_admin();
+                            if ok {
+                                println!("❌ 已拒绝「{}」的配对请求。", req.device_name);
+                            }
+                        } else {
+                            println!("当前没有待确认的配对请求。");
+                        }
+                    }
+                    "qr" => {
+                        let token = hub.security.rotate_token();
+                        let ip = primary_lan_ip();
+                        let (id, name) = {
+                            let cfg = hub.cfg.read().unwrap();
+                            (cfg.server.id.clone(), cfg.server.name.clone())
+                        };
+                        let uri = pair_uri(&ip, hub.port, &token, &id, &name);
+                        println!("\n新的配对二维码（{ip}:{}）：\n", hub.port);
+                        print_terminal_qr(&uri);
+                        println!("  {uri}\n");
+                        hub.notify_admin();
+                    }
+                    _ => {
+                        println!("可用指令: y 同意配对 | n 拒绝配对 | qr 刷新二维码");
+                    }
+                }
+            }
+        });
 }

@@ -33,13 +33,25 @@ pub fn enumerate_lan_ips() -> Vec<LanInterface> {
         }
         let octets = v4.octets();
         let name = iface.name;
-        let is_virtual = name.starts_with("utun")
-            || name.starts_with("awdl")
-            || name.starts_with("llw")
-            || name.starts_with("bridge")
-            || name.starts_with("docker")
-            || name.starts_with("veth")
-            || name.starts_with("lo");
+        let lower = name.to_ascii_lowercase();
+        let is_virtual = lower.starts_with("utun")
+            || lower.starts_with("awdl")
+            || lower.starts_with("llw")
+            || lower.starts_with("bridge")
+            || lower.starts_with("docker")
+            || lower.starts_with("veth")
+            || lower.starts_with("br-")
+            || lower.starts_with("virbr")
+            || lower.starts_with("lo")
+            || lower.contains("vethernet")
+            || lower.contains("hyper-v")
+            || lower.contains("wsl")
+            || lower.contains("vmware")
+            || lower.contains("virtualbox")
+            || lower.contains("vbox")
+            || lower.contains("tailscale")
+            || lower.contains("zerotier")
+            || lower.contains("loopback");
         let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]); // Tailscale
         let is_rfc1918 = octets[0] == 192 && octets[1] == 168
             || octets[0] == 10
@@ -48,13 +60,21 @@ pub fn enumerate_lan_ips() -> Vec<LanInterface> {
         let (priority, kind) = if !is_virtual && is_rfc1918 {
             let bonus = if name == "en0" {
                 0
-            } else if name.starts_with("en") || name.starts_with("wl") || name.starts_with("eth") {
+            } else if lower.starts_with("en")
+                || lower.starts_with("wl")
+                || lower.starts_with("eth")
+                || lower.contains("wi-fi")
+                || lower.contains("wlan")
+                || lower.contains("ethernet")
+            {
                 1
-            } else {
+            } else if octets[0] == 192 && octets[1] == 168 {
                 2
+            } else {
+                3
             };
             (bonus, "lan")
-        } else if is_cgnat || name.starts_with("utun") {
+        } else if is_cgnat || lower.starts_with("utun") {
             (10, "vpn")
         } else if !is_virtual {
             (5, "other")
@@ -95,6 +115,7 @@ pub fn pair_uri(ip: &str, port: u16, token: &str, server_id: &str, server_name: 
     format!("palm://pair?h={ip}&p={port}&t={token}&id={server_id}&n={encoded_name}")
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn render_qr_svg(content: &str) -> String {
     match qrcode::QrCode::new(content.as_bytes()) {
         Ok(code) => code
@@ -144,6 +165,7 @@ impl MdnsHandle {
         Ok(Self { daemon, fullname })
     }
 
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn update(
         &mut self,
         server_id: &str,

@@ -121,15 +121,36 @@ pub fn default_config_path() -> PathBuf {
             .join("Palm")
             .join("config.toml");
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("palm")
-            .join("config.toml");
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            return PathBuf::from(appdata).join("Palm").join("config.toml");
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            return PathBuf::from(profile)
+                .join(".config")
+                .join("palm")
+                .join("config.toml");
+        }
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME") {
+            if !xdg.is_empty() {
+                return PathBuf::from(xdg).join("palm").join("config.toml");
+            }
+        }
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home)
+                .join(".config")
+                .join("palm")
+                .join("config.toml");
+        }
     }
     PathBuf::from("palm-config.toml")
 }
 
+#[cfg(unix)]
 pub fn default_socket_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     if let Some(home) = std::env::var_os("HOME") {
@@ -155,6 +176,13 @@ fn detect_computer_name() -> String {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    if let Ok(name) = std::env::var("COMPUTERNAME") {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
     if let Ok(out) = Command::new("hostname").output() {
         if out.status.success() {
             let s = String::from_utf8_lossy(&out.stdout)
@@ -166,5 +194,10 @@ fn detect_computer_name() -> String {
             }
         }
     }
+    #[cfg(target_os = "windows")]
+    return "My PC".into();
+    #[cfg(target_os = "linux")]
+    return "Linux PC".into();
+    #[cfg(not(any(target_os = "windows", target_os = "linux")))]
     "My Mac".into()
 }

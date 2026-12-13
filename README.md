@@ -36,7 +36,7 @@ Palm v2 从底层协议、安全模型、输入注入引擎到桌面/移动端�
 palm/
 ├── crates/
 │   ├── palm-protocol/     # 协议 v2：Q4 二进制帧 + 强类型控制消息 + 黄金向量测试
-│   ├── palm-input/        # 平台输入抽象 + macOS 生产级后端（CGEvent / NSEvent 媒体键 / 动态多屏 / 剪贴板）
+│   ├── palm-input/        # 跨平台原生输入与剪贴板后端（macOS CGEvent / Windows SendInput / Linux X11+uinput）
 │   └── palm-server/       # 核心守护进程：WS v2 / 安全配对 / UDS 0600 管理面 / 真实网卡枚举 / mDNS
 ├── apps/
 │   ├── macos/             # 原生 SwiftUI macOS 菜单栏伴侣 App
@@ -45,7 +45,8 @@ palm/
 │   ├── protocol-v2.md     # 协议 v2 规范
 │   └── gesture-vectors.json # 跨端手势与编码黄金测试集
 └── scripts/
-    └── build-macos.sh     # 一键构建 Rust + SwiftUI + 签名 dist/Palm.app
+    ├── build-macos.sh     # 一键构建 Rust + SwiftUI + 签名 dist/Palm.app
+    └── build-servers.sh   # 交叉编译打包 Windows x86_64 与 Linux x86_64/aarch64 独立服务端
 ```
 
 ---
@@ -73,7 +74,20 @@ open dist/Palm.app
 cargo run --release -p palm-server
 ```
 
-### 2. Android 手机端
+### 2. Windows / Linux 桌面端
+
+直接从 [GitHub Releases](https://github.com/dastuer/palm/releases) 下载对应压缩包解压运行，或使用脚本交叉构建：
+
+```bash
+# 交叉编译 Windows x86_64 + Linux x86_64/aarch64 静态服务端到 dist/
+./scripts/build-servers.sh
+```
+
+- **Windows**：解压运行 `palm-server.exe`（控制管理员权限窗口时请右键「以管理员身份运行」；首次运行在防火墙弹窗中允许专用网络访问）。
+- **Linux**：解压运行 `./palm-server`（X11 桌面自动走 XTEST；Wayland 桌面自动走 `/dev/uinput`，需具备 `input` 组权限；剪贴板同步依赖 `wl-clipboard` / `xclip` / `xsel`）。
+- 启动后可直接扫描终端二维码配对，或在手机 App 点击「附近电脑」后在电脑终端按 `y` 回车同意（支持 `y` / `n` / `qr` 指令）。
+
+### 3. Android 手机端
 
 用 Android Studio 打开 `apps/android`，或命令行构建：
 
@@ -96,4 +110,4 @@ cd apps/android
 - [x] **Android 客户端**：Jetpack Compose、mDNS 自动发现、新版触控引擎、原生键盘辅助条、遥控与剪贴板
 - [ ] **iOS 客户端 v2**：SwiftUI + Bonjour 自动发现 + CoreHaptics（复用 `spec/protocol-v2.md`）
 - [ ] **Web PWA v2**：极简扫码应急版（复用协议 v2 与设计 Token）
-- [ ] **Windows / Linux 后端适配**：同步协议 v2 媒体键、虚拟桌面手势与剪贴板
+- [x] **Windows / Linux 后端适配**：Windows `SendInput` + 原生剪贴板、Linux X11(XTEST) / Wayland(`uinput`)、跨平台虚拟桌面手势与终端交互配对
