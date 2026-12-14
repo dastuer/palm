@@ -33,8 +33,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VIRTUAL_KEY,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SetProcessDPIAware,
+    GetCursorPos, GetSystemMetrics, HWND_BROADCAST, SC_MONITORPOWER, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendNotifyMessageW,
+    SetProcessDPIAware, WM_SYSCOMMAND,
 };
 
 use crate::{InputBackend, Key};
@@ -468,6 +469,7 @@ impl InputBackend for WindowsBackend {
                 }
                 Ok(())
             }
+            "display_sleep" => self.media(MediaAction::DisplaySleep),
             "none" | "" => Ok(()),
             other => {
                 tracing::debug!("ignoring unknown gesture action: {other}");
@@ -524,6 +526,38 @@ impl InputBackend for WindowsBackend {
     }
 
     fn media(&mut self, action: MediaAction) -> anyhow::Result<()> {
+        match action {
+            MediaAction::DisplaySleep => {
+                let _ = self.release_all();
+                unsafe {
+                    // Non-blocking broadcast puts all attached HDMI/DP/built-in monitors into DPMS sleep.
+                    if SendNotifyMessageW(
+                        HWND_BROADCAST,
+                        WM_SYSCOMMAND,
+                        SC_MONITORPOWER as usize,
+                        2,
+                    ) == 0
+                    {
+                        anyhow::bail!("SendNotifyMessageW(SC_MONITORPOWER, OFF) failed");
+                    }
+                }
+                return Ok(());
+            }
+            MediaAction::DisplayWake => {
+                unsafe {
+                    let _ = SendNotifyMessageW(
+                        HWND_BROADCAST,
+                        WM_SYSCOMMAND,
+                        SC_MONITORPOWER as usize,
+                        -1,
+                    );
+                }
+                // Zero-delta relative move reliably wakes Windows display power state without shifting cursor.
+                self.send_mouse(MOUSEEVENTF_MOVE, 0, 0, 0);
+                return Ok(());
+            }
+            _ => {}
+        }
         let code = match action {
             MediaAction::PlayPause => vk::MEDIA_PLAY_PAUSE,
             MediaAction::Next => vk::MEDIA_NEXT,
@@ -535,6 +569,7 @@ impl InputBackend for WindowsBackend {
                 tracing::debug!("brightness keys are not supported via Win32 SendInput");
                 return Ok(());
             }
+            MediaAction::DisplaySleep | MediaAction::DisplayWake => unreachable!(),
         };
         self.send_keybd(code, 0, KEYEVENTF_EXTENDEDKEY);
         self.send_keybd(code, 0, KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP);

@@ -125,6 +125,93 @@ fn linux_open_url(url: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Put all attached Linux monitors (built-in, HDMI, DisplayPort) into DPMS sleep or wake them.
+/// Probes Wayland compositor tools and X11 `xset` in priority order.
+fn linux_display_power(sleep: bool) -> anyhow::Result<()> {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let mut candidates: Vec<(&str, &[&str])> = Vec::new();
+    let wayland_cmds: &[(&str, &[&str])] = if sleep {
+        &[
+            ("kscreen-doctor", &["--dpms", "off"]),
+            ("hyprctl", &["dispatch", "dpms", "off"]),
+            ("swaymsg", &["output", "*", "power", "off"]),
+            (
+                "gdbus",
+                &[
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.Mutter.DisplayConfig",
+                    "--object-path",
+                    "/org/gnome/Mutter/DisplayConfig",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Set",
+                    "org.gnome.Mutter.DisplayConfig",
+                    "PowerSaveMode",
+                    "<int32 1>",
+                ],
+            ),
+        ]
+    } else {
+        &[
+            ("kscreen-doctor", &["--dpms", "on"]),
+            ("hyprctl", &["dispatch", "dpms", "on"]),
+            ("swaymsg", &["output", "*", "power", "on"]),
+            (
+                "gdbus",
+                &[
+                    "call",
+                    "--session",
+                    "--dest",
+                    "org.gnome.Mutter.DisplayConfig",
+                    "--object-path",
+                    "/org/gnome/Mutter/DisplayConfig",
+                    "--method",
+                    "org.freedesktop.DBus.Properties.Set",
+                    "org.gnome.Mutter.DisplayConfig",
+                    "PowerSaveMode",
+                    "<int32 0>",
+                ],
+            ),
+        ]
+    };
+    let xset_cmd: (&str, &[&str]) = if sleep {
+        ("xset", &["dpms", "force", "off"])
+    } else {
+        ("xset", &["dpms", "force", "on"])
+    };
+
+    if is_wayland {
+        candidates.extend_from_slice(wayland_cmds);
+        if std::env::var_os("DISPLAY").is_some() {
+            candidates.push(xset_cmd);
+        }
+    } else {
+        if std::env::var_os("DISPLAY").is_some() {
+            candidates.push(xset_cmd);
+        }
+        candidates.extend_from_slice(wayland_cmds);
+    }
+
+    for (bin, args) in candidates {
+        if let Ok(status) = Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "display power control unavailable (requires xset / X11 DPMS, kscreen-doctor, hyprctl, swaymsg, or GNOME gdbus)"
+    )
+}
+
 // ---------------------------------------------------------------------------
 // X11 (XTEST via pure-Rust x11rb)
 // ---------------------------------------------------------------------------
@@ -136,13 +223,14 @@ mod x11 {
 
     use palm_protocol::{ButtonAction, MediaAction, ModifierState, MouseBtn, ScrollPhase};
     use x11rb::connection::Connection;
+    use x11rb::protocol::dpms::{ConnectionExt as _, DPMSMode};
     use x11rb::protocol::xproto::ConnectionExt;
     use x11rb::protocol::xtest::ConnectionExt as _;
     use x11rb::rust_connection::RustConnection;
 
     use super::{
         PINCH_STEP_PERMILLE, SCROLL_PX_PER_STEP, linux_clipboard_get, linux_clipboard_set,
-        linux_clipboard_set_image, linux_open_url,
+        linux_clipboard_set_image, linux_display_power, linux_open_url,
     };
     use crate::{InputBackend, Key};
 
@@ -460,6 +548,7 @@ mod x11 {
                     self.press_keysym(ks::PRINT, false)
                 }
                 "lock_screen" => self.key_combo(&[Key::Cmd, Key::Char('l')]),
+                "display_sleep" => self.media(MediaAction::DisplaySleep),
                 "none" | "" => Ok(()),
                 other => {
                     tracing::debug!("ignoring unknown gesture action: {other}");
@@ -534,6 +623,35 @@ mod x11 {
         }
 
         fn media(&mut self, action: MediaAction) -> anyhow::Result<()> {
+            match action {
+                MediaAction::DisplaySleep => {
+                    let _ = self.release_all();
+                    if self.conn.dpms_enable().is_ok()
+                        && self
+                            .conn
+                            .dpms_force_level(DPMSMode::OFF)
+                            .ok()
+                            .and_then(|c| c.check().ok())
+                            .is_some()
+                    {
+                        return Ok(());
+                    }
+                    return linux_display_power(true);
+                }
+                MediaAction::DisplayWake => {
+                    if self
+                        .conn
+                        .dpms_force_level(DPMSMode::ON)
+                        .ok()
+                        .and_then(|c| c.check().ok())
+                        .is_some()
+                    {
+                        return Ok(());
+                    }
+                    return linux_display_power(false);
+                }
+                _ => {}
+            }
             let keysym = match action {
                 MediaAction::PlayPause => 0x1008_ff14,  // XF86AudioPlay
                 MediaAction::Next => 0x1008_ff17,       // XF86AudioNext
@@ -543,6 +661,7 @@ mod x11 {
                 MediaAction::Mute => 0x1008_ff12,       // XF86AudioMute
                 MediaAction::BrightUp => 0x1008_ff02,   // XF86MonBrightnessUp
                 MediaAction::BrightDown => 0x1008_ff03, // XF86MonBrightnessDown
+                MediaAction::DisplaySleep | MediaAction::DisplayWake => unreachable!(),
             };
             let Some(&(code, _)) = self.keymap.get(&keysym) else {
                 tracing::debug!("X11 media keysym 0x{keysym:x} not mapped in current keymap");
@@ -609,7 +728,7 @@ mod uinput {
 
     use super::{
         PINCH_STEP_PERMILLE, SCROLL_PX_PER_STEP, linux_clipboard_get, linux_clipboard_set,
-        linux_clipboard_set_image, linux_open_url,
+        linux_clipboard_set_image, linux_display_power, linux_open_url,
     };
     use crate::{InputBackend, Key};
 
@@ -1081,6 +1200,7 @@ mod uinput {
                     self.syn()
                 }
                 "lock_screen" => self.key_combo(&[Key::Cmd, Key::Char('l')]),
+                "display_sleep" => self.media(MediaAction::DisplaySleep),
                 "none" | "" => Ok(()),
                 other => {
                     tracing::debug!("ignoring unknown gesture action: {other}");
@@ -1155,6 +1275,16 @@ mod uinput {
         }
 
         fn media(&mut self, action: MediaAction) -> anyhow::Result<()> {
+            match action {
+                MediaAction::DisplaySleep => {
+                    let _ = self.release_all();
+                    return linux_display_power(true);
+                }
+                MediaAction::DisplayWake => {
+                    return linux_display_power(false);
+                }
+                _ => {}
+            }
             let code = match action {
                 MediaAction::PlayPause => kc::PLAYPAUSE,
                 MediaAction::Next => kc::NEXTSONG,
@@ -1164,6 +1294,7 @@ mod uinput {
                 MediaAction::Mute => kc::MUTE,
                 MediaAction::BrightUp => kc::BRIGHTNESSUP,
                 MediaAction::BrightDown => kc::BRIGHTNESSDOWN,
+                MediaAction::DisplaySleep | MediaAction::DisplayWake => unreachable!(),
             };
             self.emit(EV_KEY, code, 1)?;
             self.syn()?;

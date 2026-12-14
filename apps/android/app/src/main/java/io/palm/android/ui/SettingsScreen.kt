@@ -63,6 +63,7 @@ private val GESTURE_OPTIONS = listOf(
     "show_desktop" to "显示桌面",
     "screenshot" to "区域截屏",
     "lock_screen" to "锁定屏幕",
+    "display_sleep" to "关闭显示器",
     "none" to "无动作",
 )
 

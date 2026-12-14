@@ -30,6 +30,7 @@ struct SettingsView: View {
         ("show_desktop", "显示桌面"),
         ("screenshot", "区域截屏"),
         ("lock_screen", "锁定屏幕"),
+        ("display_sleep", "关闭显示器"),
         ("none", "无动作"),
     ]
 

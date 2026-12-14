@@ -14,7 +14,7 @@ use axum::response::Response;
 use futures_util::{Sink, SinkExt, StreamExt};
 use palm_input::parse_key;
 use palm_protocol::{
-    from_q4, ClientMessage, GestureDir, ModifierState, PointerEvent, ServerMessage,
+    from_q4, ClientMessage, GestureDir, MediaAction, ModifierState, PointerEvent, ServerMessage,
     PROTOCOL_VERSION,
 };
 use tokio::sync::{mpsc, oneshot};
@@ -28,6 +28,8 @@ use crate::security::{
 const PACER_TICK: Duration = Duration::from_millis(8); // 120Hz micro-smoother & blackout coasting tick
 const PACER_IMMEDIATE_MIN_GAP: Duration = Duration::from_millis(5);
 const PACER_BURST_MIN_PX: f64 = 16.0;
+/// Suppress residual finger jitter briefly right after `display_sleep` so monitors stay dark.
+const DISPLAY_SLEEP_POINTER_COOLDOWN: Duration = Duration::from_millis(900);
 const PACER_MIN_SLICE_CAP_PX: f64 = 32.0;
 const COAST_TRIGGER_DELAY: Duration = Duration::from_millis(18);
 const COAST_MIN_SPEED_PX_PER_SEC: f64 = 350.0;
@@ -425,7 +427,10 @@ pub async fn run_session(socket: WebSocket, hub: Arc<Hub>, conn_id: u64) {
                 match sig {
                     StageSignal::Udp(UdpEvent::Move { dx, dy, is_burst }) => {
                         last_activity = Instant::now();
-                        if !hub.paused.load(Ordering::Relaxed) && hub.trusted.load(Ordering::Relaxed) {
+                        if !hub.paused.load(Ordering::Relaxed)
+                            && hub.trusted.load(Ordering::Relaxed)
+                            && !hub.is_pointer_suppressed()
+                        {
                             if let Some((mx, my)) = pacer.push(dx, dy, is_burst) {
                                 if let Err(e) = hub.backend.lock().await.move_rel(mx, my) {
                                     tracing::warn!("udp pointer move failed: {e}");
@@ -437,7 +442,10 @@ pub async fn run_session(socket: WebSocket, hub: Arc<Hub>, conn_id: u64) {
                     }
                     StageSignal::Udp(UdpEvent::Stop) => {
                         last_activity = Instant::now();
-                        if !hub.paused.load(Ordering::Relaxed) && hub.trusted.load(Ordering::Relaxed) {
+                        if !hub.paused.load(Ordering::Relaxed)
+                            && hub.trusted.load(Ordering::Relaxed)
+                            && !hub.is_pointer_suppressed()
+                        {
                             if let Some((mx, my)) = pacer.stop_motion() {
                                 if let Err(e) = hub.backend.lock().await.move_rel(mx, my) {
                                     tracing::warn!("udp stop flush failed: {e}");
@@ -502,7 +510,11 @@ pub async fn run_session(socket: WebSocket, hub: Arc<Hub>, conn_id: u64) {
                     None => std::future::pending().await,
                 }
             } => {
-                if matches!(stage, Stage::Active { .. }) && !hub.paused.load(Ordering::Relaxed) && hub.trusted.load(Ordering::Relaxed) {
+                if matches!(stage, Stage::Active { .. })
+                    && !hub.paused.load(Ordering::Relaxed)
+                    && hub.trusted.load(Ordering::Relaxed)
+                    && !hub.is_pointer_suppressed()
+                {
                     if let Some((mx, my)) = pacer.tick() {
                         if let Err(e) = hub.backend.lock().await.move_rel(mx, my) {
                             tracing::warn!("paced pointer inject failed: {e}");
@@ -1371,6 +1383,62 @@ async fn handle_control(
         }
 
         ClientMessage::Media { action } => {
+            match action {
+                MediaAction::DisplaySleep => {
+                    hub.suppress_pointer_for(DISPLAY_SLEEP_POINTER_COOLDOWN);
+                    match hub.backend.lock().await.media(action) {
+                        Ok(()) => {
+                            send_msg(
+                                tx,
+                                &ServerMessage::ActionAck {
+                                    action: "display_sleep".into(),
+                                    message: "已关闭电脑显示器".into(),
+                                },
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            hub.clear_pointer_suppress();
+                            send_msg(
+                                tx,
+                                &ServerMessage::Error {
+                                    code: "display_power_failed".into(),
+                                    message: format!("关闭显示器失败: {e}"),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    return None;
+                }
+                MediaAction::DisplayWake => {
+                    hub.clear_pointer_suppress();
+                    match hub.backend.lock().await.media(action) {
+                        Ok(()) => {
+                            send_msg(
+                                tx,
+                                &ServerMessage::ActionAck {
+                                    action: "display_wake".into(),
+                                    message: "已唤醒电脑显示器".into(),
+                                },
+                            )
+                            .await;
+                        }
+                        Err(e) => {
+                            send_msg(
+                                tx,
+                                &ServerMessage::Error {
+                                    code: "display_power_failed".into(),
+                                    message: format!("唤醒显示器失败: {e}"),
+                                },
+                            )
+                            .await;
+                        }
+                    }
+                    return None;
+                }
+                _ => {}
+            }
             inject(hub, |b| b.media(action), untrusted_warned, tx).await;
             // Proactively probe media state at ~70ms / 250ms / 700ms / 1400ms so play/pause,
             // track skip, volume, and mute changes reflect near-instantly on the remote.
@@ -1416,6 +1484,10 @@ async fn handle_pointer(
     }
 
     if let PointerEvent::Move { dx_q4, dy_q4 } = ev {
+        if hub.is_pointer_suppressed() {
+            pacer.clear();
+            return;
+        }
         if let Some((mx, my)) = pacer.push(from_q4(dx_q4), from_q4(dy_q4), false) {
             if let Err(e) = hub.backend.lock().await.move_rel(mx, my) {
                 tracing::warn!("pointer move failed: {e}");
@@ -1424,9 +1496,18 @@ async fn handle_pointer(
         return;
     }
 
+    if matches!(ev, PointerEvent::Scroll { .. }) && hub.is_pointer_suppressed() {
+        pacer.clear();
+        return;
+    }
+
     // Flush any pending paced motion BEFORE clicks, scrolls, pinches, or gestures so targets align 100%.
-    if let Some((mx, my)) = pacer.drain_all() {
-        let _ = hub.backend.lock().await.move_rel(mx, my);
+    if !hub.is_pointer_suppressed() {
+        if let Some((mx, my)) = pacer.drain_all() {
+            let _ = hub.backend.lock().await.move_rel(mx, my);
+        }
+    } else {
+        pacer.clear();
     }
 
     let res = match ev {
@@ -1468,6 +1549,10 @@ async fn handle_pointer(
                     _ => "none".into(),
                 }
             };
+            if action == "display_sleep" {
+                hub.suppress_pointer_for(DISPLAY_SLEEP_POINTER_COOLDOWN);
+                pacer.clear();
+            }
             hub.backend.lock().await.gesture(&action)
         }
     };

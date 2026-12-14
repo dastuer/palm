@@ -54,7 +54,7 @@ All multi-byte integers are **little-endian**. `Q4` values represent `round(logi
 - `modifiers`: `{ "type": "modifiers", "cmd": true, "alt": false, "ctrl": false, "shift": false }`
 - `text`: `{ "type": "text", "text": "你好世界" }`
 - `backspace`: `{ "type": "backspace", "count": 1 }`
-- `media`: `{ "type": "media", "action": "play_pause" | "next" | "prev" | "vol_up" | "vol_down" | "mute" | "bright_up" | "bright_down" }`
+- `media`: `{ "type": "media", "action": "play_pause" | "next" | "prev" | "vol_up" | "vol_down" | "mute" | "bright_up" | "bright_down" | "display_sleep" | "display_wake" }` (`display_sleep` puts all attached built-in/HDMI/DP monitors into OS DPMS sleep without sleeping the host; `display_wake` wakes them back up)
 - `clipboard_set`: `{ "type": "clipboard_set", "text": "...", "paste": false }` (`paste` optional, default `false`; when `true`, writes clipboard and triggers host Paste shortcut)
 - `clipboard_set_image`: `{ "type": "clipboard_set_image", "mime": "image/png" | "image/jpeg", "data_b64": "...", "paste": false }` (writes decoded image bytes ≤ 2 MB to host clipboard and optionally pastes)
 - `clipboard_get`: `{ "type": "clipboard_get" }`
@@ -75,7 +75,7 @@ All multi-byte integers are **little-endian**. `Q4` values represent `round(logi
 - `file_offer`: `{ "type": "file_offer", "id": "...", "name": "report.pdf", "size": 1048576, "mime": "application/pdf", "created_at": 1700000000 }` (pushed immediately when the host offers a file for the client to download via `/api/files/{id}`)
 - `file_removed`: `{ "type": "file_removed", "id": "..." }` (pushed when the host removes or cancels an offered file)
 - `pong`: `{ "type": "pong", "ts": 1700000000000 }`
-- `action_ack`: `{ "type": "action_ack", "action": "open_url" | "clipboard_paste" | "clipboard_image", "message": "..." }`
+- `action_ack`: `{ "type": "action_ack", "action": "open_url" | "clipboard_paste" | "clipboard_image" | "display_sleep" | "display_wake", "message": "..." }`
 - `error`: `{ "type": "error", "code": "...", "message": "..." }`
 
 ## 4. Authenticated Bidirectional File Transfer (HTTP Streaming)

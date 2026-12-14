@@ -34,10 +34,12 @@ import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
+import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
@@ -390,6 +392,25 @@ private fun LandscapeRemoteSheetContent(
                         MediaPill(Icons.Rounded.BrightnessLow, "亮度-", Modifier.weight(1f), height = 34.dp) { onMedia("bright_down") }
                         MediaPill(Icons.Rounded.BrightnessHigh, "亮度+", Modifier.weight(1f), height = 34.dp) { onMedia("bright_up") }
                     }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        MediaPill(
+                            icon = Icons.Rounded.PowerSettingsNew,
+                            desc = "关闭显示器",
+                            modifier = Modifier.weight(1.15f),
+                            height = 34.dp,
+                            label = "关闭显示器",
+                        ) { onMedia("display_sleep") }
+                        MediaPill(
+                            icon = Icons.Rounded.LightMode,
+                            desc = "唤醒屏幕",
+                            modifier = Modifier.weight(0.85f),
+                            height = 34.dp,
+                            label = "唤醒",
+                        ) { onMedia("display_wake") }
+                    }
                 }
 
                 if (clipboardEnabled) {
@@ -548,7 +569,7 @@ private fun PortraitRemoteSheetContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text("媒体与亮度", fontSize = 12.sp, color = p.textSecondary, fontWeight = FontWeight.Medium)
+                Text("媒体与显示", fontSize = 12.sp, color = p.textSecondary, fontWeight = FontWeight.Medium)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -659,6 +680,25 @@ private fun PortraitRemoteSheetContent(
                 MediaPill(Icons.AutoMirrored.Rounded.VolumeUp, "音量+", Modifier.weight(1f)) { onMedia("vol_up") }
                 MediaPill(Icons.Rounded.BrightnessLow, "亮度-", Modifier.weight(1f)) { onMedia("bright_down") }
                 MediaPill(Icons.Rounded.BrightnessHigh, "亮度+", Modifier.weight(1f)) { onMedia("bright_up") }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MediaPill(
+                    icon = Icons.Rounded.PowerSettingsNew,
+                    desc = "关闭显示器",
+                    modifier = Modifier.weight(1.25f),
+                    height = 42.dp,
+                    label = "关闭显示器",
+                ) { onMedia("display_sleep") }
+                MediaPill(
+                    icon = Icons.Rounded.LightMode,
+                    desc = "唤醒屏幕",
+                    modifier = Modifier.weight(0.95f),
+                    height = 42.dp,
+                    label = "唤醒屏幕",
+                ) { onMedia("display_wake") }
             }
         }
 
@@ -826,9 +866,11 @@ private fun MediaPill(
             Spacer(Modifier.width(4.dp))
             Text(
                 text = label,
-                fontSize = 12.5.sp,
+                fontSize = if (height < 40.dp) 11.5.sp else 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = tint,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

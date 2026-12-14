@@ -3,6 +3,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use palm_input::InputBackend;
 use palm_protocol::{HostPrefs, MediaState, ServerMessage};
@@ -126,6 +127,10 @@ pub struct Hub {
     pub trusted: AtomicBool,
     pub paused: AtomicBool,
     pub conn_seq: AtomicU64,
+    /// Monotonic baseline + temporary pointer-motion suppression deadline (ms since `started_at`)
+    /// used right after `display_sleep` so residual finger jitter never immediately re-wakes monitors.
+    pub started_at: Instant,
+    pub pointer_suppress_until_ms: AtomicU64,
     pub media: RwLock<MediaState>,
     /// Notifies local admin SSE subscribers whenever state changes.
     pub admin_tx: broadcast::Sender<()>,
@@ -174,6 +179,8 @@ impl Hub {
             trusted: AtomicBool::new(trusted),
             paused: AtomicBool::new(false),
             conn_seq: AtomicU64::new(1),
+            started_at: Instant::now(),
+            pointer_suppress_until_ms: AtomicU64::new(0),
             media: RwLock::new(palm_input::query_media_state()),
             admin_tx,
             host_status_tx,
@@ -181,6 +188,32 @@ impl Hub {
             file_tx,
             shutdown_tx,
         })
+    }
+
+    /// Temporarily suppresses pointer/scroll injection (e.g., right after `display_sleep`)
+    /// so finger-lift jitter does not immediately re-wake a sleeping monitor.
+    pub fn suppress_pointer_for(&self, duration: Duration) {
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        let until = now_ms.saturating_add(duration.as_millis() as u64).max(1);
+        self.pointer_suppress_until_ms.store(until, Ordering::Relaxed);
+    }
+
+    pub fn clear_pointer_suppress(&self) {
+        self.pointer_suppress_until_ms.store(0, Ordering::Relaxed);
+    }
+
+    pub fn is_pointer_suppressed(&self) -> bool {
+        let until = self.pointer_suppress_until_ms.load(Ordering::Relaxed);
+        if until == 0 {
+            return false;
+        }
+        let now_ms = self.started_at.elapsed().as_millis() as u64;
+        if now_ms < until {
+            true
+        } else {
+            self.pointer_suppress_until_ms.store(0, Ordering::Relaxed);
+            false
+        }
     }
 
     /// Re-queries host audio playback / volume / mute state (lock-free CoreAudio) and broadcasts if changed.

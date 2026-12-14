@@ -289,6 +289,8 @@ pub enum MediaAction {
     Mute,
     BrightUp,
     BrightDown,
+    DisplaySleep,
+    DisplayWake,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -733,6 +735,26 @@ mod tests {
         let s = serde_json::to_string(&media).unwrap();
         assert_eq!(s, r#"{"type":"media","action":"bright_up"}"#);
         assert_eq!(serde_json::from_str::<ClientMessage>(&s).unwrap(), media);
+
+        let sleep = ClientMessage::Media {
+            action: MediaAction::DisplaySleep,
+        };
+        let sleep_json = serde_json::to_string(&sleep).unwrap();
+        assert_eq!(sleep_json, r#"{"type":"media","action":"display_sleep"}"#);
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(&sleep_json).unwrap(),
+            sleep
+        );
+
+        let wake = ClientMessage::Media {
+            action: MediaAction::DisplayWake,
+        };
+        let wake_json = serde_json::to_string(&wake).unwrap();
+        assert_eq!(wake_json, r#"{"type":"media","action":"display_wake"}"#);
+        assert_eq!(
+            serde_json::from_str::<ClientMessage>(&wake_json).unwrap(),
+            wake
+        );
 
         let ms = ServerMessage::from(MediaState {
             is_playing: true,

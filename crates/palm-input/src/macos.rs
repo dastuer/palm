@@ -329,8 +329,8 @@ fn modifier_flag(k: Key) -> Option<u64> {
 }
 
 /// IOKit hidsystem/ev_keymap.h NX_KEYTYPE_* constants.
-fn nx_media_keytype(action: MediaAction) -> isize {
-    match action {
+fn nx_media_keytype(action: MediaAction) -> Option<isize> {
+    Some(match action {
         MediaAction::VolUp => 0,
         MediaAction::VolDown => 1,
         MediaAction::BrightUp => 2,
@@ -339,7 +339,38 @@ fn nx_media_keytype(action: MediaAction) -> isize {
         MediaAction::PlayPause => 16,
         MediaAction::Next => 17,
         MediaAction::Prev => 18,
+        MediaAction::DisplaySleep | MediaAction::DisplayWake => return None,
+    })
+}
+
+/// Put all attached macOS displays (built-in, HDMI, DisplayPort, USB-C) to sleep
+/// without putting the Mac host itself to sleep.
+fn macos_display_sleep() -> anyhow::Result<()> {
+    let status = Command::new("/usr/bin/pmset")
+        .arg("displaysleepnow")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()?;
+    if !status.success() {
+        anyhow::bail!("pmset displaysleepnow failed: {status}");
     }
+    Ok(())
+}
+
+/// Declare brief user activity via IOKit (`caffeinate -u -t 1`) to reliably wake
+/// built-in and external HDMI/DP displays on both Apple Silicon and Intel Macs.
+fn macos_display_wake() -> anyhow::Result<()> {
+    let mut child = Command::new("/usr/bin/caffeinate")
+        .args(["-u", "-t", "1"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
 }
 
 fn query_displays() -> Vec<CGRect> {
@@ -825,6 +856,7 @@ impl InputBackend for MacBackend {
             "show_desktop" => self.key_combo(&[Key::Fn, Key::F(11)]),
             "screenshot" => self.key_combo(&[Key::Cmd, Key::Shift, Key::Char('4')]),
             "lock_screen" => self.key_combo(&[Key::Ctrl, Key::Cmd, Key::Char('q')]),
+            "display_sleep" => self.media(MediaAction::DisplaySleep),
             "none" | "" => Ok(()),
             other => {
                 tracing::debug!("ignoring unknown gesture action: {other}");
@@ -892,9 +924,20 @@ impl InputBackend for MacBackend {
     }
 
     fn media(&mut self, action: MediaAction) -> anyhow::Result<()> {
-        let kt = nx_media_keytype(action);
-        self.post_nx_media_key(kt, true)?;
-        self.post_nx_media_key(kt, false)?;
+        match action {
+            MediaAction::DisplaySleep => {
+                let _ = self.release_all();
+                return macos_display_sleep();
+            }
+            MediaAction::DisplayWake => {
+                return macos_display_wake();
+            }
+            _ => {}
+        }
+        if let Some(kt) = nx_media_keytype(action) {
+            self.post_nx_media_key(kt, true)?;
+            self.post_nx_media_key(kt, false)?;
+        }
         Ok(())
     }
 

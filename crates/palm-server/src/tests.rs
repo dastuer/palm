@@ -566,6 +566,88 @@ async fn four_finger_gestures_middle_click_paste_image_and_open_url() {
 }
 
 #[tokio::test]
+async fn display_sleep_suppresses_jitter_and_wake_restores_pointer() {
+    let (hub, rec, port, dir) = start_test_server().await;
+    let tok = hub.security.rotate_token();
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+    send_cli(
+        &mut ws,
+        &ClientMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            device_id: "phone-disp".into(),
+            device_name: "Pixel 9".into(),
+            platform: "android".into(),
+            app_version: "2.2.1".into(),
+        },
+    )
+    .await;
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::Welcome { .. }));
+    send_cli(&mut ws, &ClientMessage::PairToken { token: tok }).await;
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::PairOk { .. }));
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::MediaStatus { .. }));
+
+    // 1. Trigger display sleep -> ActionAck + pointer suppression cooldown active.
+    send_cli(
+        &mut ws,
+        &ClientMessage::Media {
+            action: MediaAction::DisplaySleep,
+        },
+    )
+    .await;
+    match recv_srv(&mut ws).await {
+        ServerMessage::ActionAck { action, .. } => assert_eq!(action, "display_sleep"),
+        other => panic!("expected ActionAck display_sleep, got {other:?}"),
+    }
+
+    // Residual pointer move immediately after sleep must be silently suppressed.
+    let jitter = PointerEvent::Move {
+        dx_q4: to_q4(6.0),
+        dy_q4: to_q4(4.0),
+    };
+    ws.send(TMsg::Binary(jitter.encode().into())).await.unwrap();
+    send_cli(&mut ws, &ClientMessage::Ping { ts: 1, rtt_ms: None }).await;
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::Pong { ts: 1 }));
+    assert!(
+        rec.lock().unwrap().moves.is_empty(),
+        "residual pointer jitter during display_sleep cooldown should be dropped"
+    );
+
+    // 2. Trigger display wake -> ActionAck + pointer motion resumes immediately.
+    send_cli(
+        &mut ws,
+        &ClientMessage::Media {
+            action: MediaAction::DisplayWake,
+        },
+    )
+    .await;
+    match recv_srv(&mut ws).await {
+        ServerMessage::ActionAck { action, .. } => assert_eq!(action, "display_wake"),
+        other => panic!("expected ActionAck display_wake, got {other:?}"),
+    }
+
+    let real_move = PointerEvent::Move {
+        dx_q4: to_q4(10.0),
+        dy_q4: to_q4(-5.0),
+    };
+    ws.send(TMsg::Binary(real_move.encode().into())).await.unwrap();
+    send_cli(&mut ws, &ClientMessage::Ping { ts: 2, rtt_ms: None }).await;
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::Pong { ts: 2 }));
+
+    {
+        let r = rec.lock().unwrap();
+        assert_eq!(
+            r.media,
+            vec![MediaAction::DisplaySleep, MediaAction::DisplayWake]
+        );
+        assert_eq!(r.moves, vec![(10.0, -5.0)]);
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
 async fn bidirectional_file_transfer_auth_upload_offer_and_download() {
     use axum::body::{to_bytes, Body};
     use axum::http::{header, Request, StatusCode};
