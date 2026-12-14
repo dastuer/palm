@@ -23,6 +23,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import io.palm.android.core.GestureEngine
@@ -41,9 +42,10 @@ fun TouchpadSurface(
     engine: GestureEngine,
     isDragging: Boolean,
     modifier: Modifier = Modifier,
+    cornerRadius: Dp = 22.dp,
 ) {
     val p = LocalPalmPalette.current
-    val shape = RoundedCornerShape(22.dp)
+    val shape = RoundedCornerShape(cornerRadius)
     val borderColor = if (isDragging) p.accent else p.hairline
     val borderWidth = if (isDragging) 1.75.dp else 1.dp
     val dotArgb = p.trackpadDot.toArgb()
@@ -229,14 +231,15 @@ fun CompactClickBar(
     showMiddle: Boolean = true,
     onButton: (btn: Byte, down: Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
     val p = LocalPalmPalette.current
-    val shape = RoundedCornerShape(16.dp)
+    val shape = RoundedCornerShape(if (compact) 12.dp else 16.dp)
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(48.dp)
+            .height(if (compact) 46.dp else 48.dp)
             .clip(shape)
             .background(p.surface)
             .border(1.dp, p.hairline, shape),
@@ -381,20 +384,23 @@ fun AntiConflictGestureBar(
     lastTouchpadMoveMs: () -> Long,
     onDragHoldDown: () -> Unit,
     onDragHoldUp: () -> Unit,
-    onDragLockToggle: (locked: Boolean) -> Unit,
+    onDragLockToggle: (Boolean) -> Unit,
     onGestureSwipe: (dir: Byte) -> Unit,
     onRailTap: () -> Unit,
     onMiddleButton: (down: Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
+    showLeftRightButtons: Boolean = false,
+    onLeftRightButton: ((btn: Byte, down: Boolean) -> Unit)? = null,
 ) {
     val p = LocalPalmPalette.current
-    val shape = RoundedCornerShape(15.dp)
+    val shape = RoundedCornerShape(if (compact) 12.dp else 15.dp)
     val borderColor = if (dragLocked) p.accent.copy(alpha = 0.65f) else p.hairline
 
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(40.dp)
+            .height(if (compact) 34.dp else 40.dp)
             .clip(shape)
             .background(p.surface)
             .border(1.dp, borderColor, shape),
@@ -410,8 +416,11 @@ fun AntiConflictGestureBar(
                     this.onGestureSwipe = onGestureSwipe
                     this.onRailTap = onRailTap
                     this.onMiddleButton = onMiddleButton
+                    this.onLeftRightButton = onLeftRightButton
                     updateState(
                         dragLocked = dragLocked,
+                        compact = compact,
+                        showLeftRightButtons = showLeftRightButtons,
                         divider = p.hairline.toArgb(),
                         highlight = p.accentSoft.toArgb(),
                         accent = p.accent.toArgb(),
@@ -428,8 +437,11 @@ fun AntiConflictGestureBar(
                 view.onGestureSwipe = onGestureSwipe
                 view.onRailTap = onRailTap
                 view.onMiddleButton = onMiddleButton
+                view.onLeftRightButton = onLeftRightButton
                 view.updateState(
                     dragLocked = dragLocked,
+                    compact = compact,
+                    showLeftRightButtons = showLeftRightButtons,
                     divider = p.hairline.toArgb(),
                     highlight = p.accentSoft.toArgb(),
                     accent = p.accent.toArgb(),
@@ -449,8 +461,13 @@ private class RawGestureBarView(context: Context) : View(context) {
     var onGestureSwipe: ((Byte) -> Unit)? = null
     var onRailTap: (() -> Unit)? = null
     var onMiddleButton: ((Boolean) -> Unit)? = null
+    var onLeftRightButton: ((Byte, Boolean) -> Unit)? = null
 
     private var dragLocked = false
+    private var compact = false
+    private var showLeftRightButtons = false
+    private var leftBtnPointerId = -1
+    private var rightBtnPointerId = -1
     private var dragPointerId = -1
     private var dragDownWallMs = 0L
     private var dragUnlockPending = false
@@ -481,6 +498,8 @@ private class RawGestureBarView(context: Context) : View(context) {
 
     fun updateState(
         dragLocked: Boolean,
+        compact: Boolean,
+        showLeftRightButtons: Boolean,
         divider: Int,
         highlight: Int,
         accent: Int,
@@ -488,6 +507,10 @@ private class RawGestureBarView(context: Context) : View(context) {
         muted: Int,
     ) {
         this.dragLocked = dragLocked
+        this.compact = compact
+        this.showLeftRightButtons = showLeftRightButtons
+        labelPaint.textSize = (if (compact) 11.5f else 12.5f) * density
+        hintPaint.textSize = (if (compact) 11f else 11.5f) * density
         dividerPaint.color = divider
         highlightPaint.color = highlight
         accentPaint.color = accent
@@ -499,8 +522,11 @@ private class RawGestureBarView(context: Context) : View(context) {
 
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
-        val leftEnd = width * 0.22f
-        val rightStart = width * 0.78f
+        val w = width.toFloat()
+        val leftBtnEnd = if (showLeftRightButtons) w * 0.16f else 0f
+        val dragEnd = if (showLeftRightButtons) w * 0.29f else w * 0.22f
+        val railEnd = if (showLeftRightButtons) w * 0.71f else w * 0.78f
+        val midEnd = if (showLeftRightButtons) w * 0.84f else w
 
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
@@ -511,7 +537,13 @@ private class RawGestureBarView(context: Context) : View(context) {
                 val y = e.getY(idx)
                 val nowMs = System.currentTimeMillis()
                 when {
-                    x < leftEnd -> {
+                    showLeftRightButtons && x < leftBtnEnd -> {
+                        if (leftBtnPointerId == -1) {
+                            leftBtnPointerId = id
+                            onLeftRightButton?.invoke(ProtocolV2.BTN_LEFT, true)
+                        }
+                    }
+                    x < dragEnd -> {
                         if (dragPointerId == -1) {
                             dragPointerId = id
                             dragDownWallMs = nowMs
@@ -523,13 +555,7 @@ private class RawGestureBarView(context: Context) : View(context) {
                             }
                         }
                     }
-                    x >= rightStart -> {
-                        if (midPointerId == -1) {
-                            midPointerId = id
-                            onMiddleButton?.invoke(true)
-                        }
-                    }
-                    else -> {
+                    x < railEnd -> {
                         if (railPointerId == -1) {
                             railPointerId = id
                             railStartX = x
@@ -537,6 +563,18 @@ private class RawGestureBarView(context: Context) : View(context) {
                             railDownMs = nowMs
                             railFired = false
                             railFeedbackDir = null
+                        }
+                    }
+                    x < midEnd -> {
+                        if (midPointerId == -1) {
+                            midPointerId = id
+                            onMiddleButton?.invoke(true)
+                        }
+                    }
+                    else -> {
+                        if (rightBtnPointerId == -1) {
+                            rightBtnPointerId = id
+                            onLeftRightButton?.invoke(ProtocolV2.BTN_RIGHT, true)
                         }
                     }
                 }
@@ -565,6 +603,14 @@ private class RawGestureBarView(context: Context) : View(context) {
                 val id = e.getPointerId(idx)
                 val nowMs = System.currentTimeMillis()
                 when (id) {
+                    leftBtnPointerId -> {
+                        leftBtnPointerId = -1
+                        onLeftRightButton?.invoke(ProtocolV2.BTN_LEFT, false)
+                    }
+                    rightBtnPointerId -> {
+                        rightBtnPointerId = -1
+                        onLeftRightButton?.invoke(ProtocolV2.BTN_RIGHT, false)
+                    }
                     dragPointerId -> {
                         dragPointerId = -1
                         if (dragUnlockPending) {
@@ -601,6 +647,14 @@ private class RawGestureBarView(context: Context) : View(context) {
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                if (leftBtnPointerId != -1) {
+                    leftBtnPointerId = -1
+                    onLeftRightButton?.invoke(ProtocolV2.BTN_LEFT, false)
+                }
+                if (rightBtnPointerId != -1) {
+                    rightBtnPointerId = -1
+                    onLeftRightButton?.invoke(ProtocolV2.BTN_RIGHT, false)
+                }
                 if (dragPointerId != -1) {
                     dragPointerId = -1
                     if (!dragUnlockPending) {
@@ -624,39 +678,60 @@ private class RawGestureBarView(context: Context) : View(context) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
-        val leftEnd = w * 0.22f
-        val rightStart = w * 0.78f
+        val leftBtnEnd = if (showLeftRightButtons) w * 0.16f else 0f
+        val dragEnd = if (showLeftRightButtons) w * 0.29f else w * 0.22f
+        val railEnd = if (showLeftRightButtons) w * 0.71f else w * 0.78f
+        val midEnd = if (showLeftRightButtons) w * 0.84f else w
 
         // Active zone fills
+        if (showLeftRightButtons && leftBtnPointerId != -1) {
+            canvas.drawRect(0f, 0f, leftBtnEnd, h, highlightPaint)
+        }
         if (dragLocked || dragPointerId != -1) {
-            canvas.drawRect(0f, 0f, leftEnd, h, highlightPaint)
+            canvas.drawRect(leftBtnEnd, 0f, dragEnd, h, highlightPaint)
         }
         if (railPointerId != -1) {
-            canvas.drawRect(leftEnd, 0f, rightStart, h, highlightPaint)
+            canvas.drawRect(dragEnd, 0f, railEnd, h, highlightPaint)
         }
         if (midPointerId != -1) {
-            canvas.drawRect(rightStart, 0f, w, h, highlightPaint)
+            canvas.drawRect(railEnd, 0f, midEnd, h, highlightPaint)
+        }
+        if (showLeftRightButtons && rightBtnPointerId != -1) {
+            canvas.drawRect(midEnd, 0f, w, h, highlightPaint)
         }
 
         // Dividers
-        canvas.drawLine(leftEnd, 9f * density, leftEnd, h - 9f * density, dividerPaint)
-        canvas.drawLine(rightStart, 9f * density, rightStart, h - 9f * density, dividerPaint)
+        val divInset = (if (compact) 7f else 9f) * density
+        if (showLeftRightButtons) {
+            canvas.drawLine(leftBtnEnd, divInset, leftBtnEnd, h - divInset, dividerPaint)
+            canvas.drawLine(midEnd, divInset, midEnd, h - divInset, dividerPaint)
+        }
+        canvas.drawLine(dragEnd, divInset, dragEnd, h - divInset, dividerPaint)
+        canvas.drawLine(railEnd, divInset, railEnd, h - divInset, dividerPaint)
 
         val textY = h / 2f - (labelPaint.descent() + labelPaint.ascent()) / 2f
-
-        // Left: Drag hold / lock
         val origLabelColor = labelPaint.color
+
+        // Optional Left Mouse Button
+        if (showLeftRightButtons) {
+            if (leftBtnPointerId != -1) labelPaint.color = accentPaint.color
+            canvas.drawText("左键", leftBtnEnd * 0.5f, textY, labelPaint)
+            labelPaint.color = origLabelColor
+        }
+
+        // Drag hold / lock
         if (dragLocked || dragPointerId != -1) {
             labelPaint.color = accentPaint.color
         }
-        canvas.drawText(if (dragLocked) "拖拽中" else "拖拽", leftEnd * 0.5f, textY, labelPaint)
+        canvas.drawText(if (dragLocked) "拖拽中" else "拖拽", (leftBtnEnd + dragEnd) * 0.5f, textY, labelPaint)
         labelPaint.color = origLabelColor
 
         // Center: subtle home-indicator pill + directional hint
-        val centerX = (leftEnd + rightStart) * 0.5f
-        val pillW = 34f * density
-        val pillH = 3f * density
-        pillRect.set(centerX - pillW * 0.5f, 5.5f * density, centerX + pillW * 0.5f, 5.5f * density + pillH)
+        val centerX = (dragEnd + railEnd) * 0.5f
+        val pillW = (if (compact) 28f else 34f) * density
+        val pillH = (if (compact) 2.5f else 3f) * density
+        val pillTop = (if (compact) 4f else 5.5f) * density
+        pillRect.set(centerX - pillW * 0.5f, pillTop, centerX + pillW * 0.5f, pillTop + pillH)
         val origPillAlpha = pillPaint.alpha
         pillPaint.alpha = if (railPointerId != -1) 200 else 95
         canvas.drawRoundRect(pillRect, pillH, pillH, pillPaint)
@@ -667,19 +742,280 @@ private class RawGestureBarView(context: Context) : View(context) {
             ProtocolV2.DIR_RIGHT -> "右滑手势 →"
             ProtocolV2.DIR_UP -> "↑ 上滑手势"
             ProtocolV2.DIR_DOWN -> "↓ 下滑手势"
-            else -> "← 桌面 · 上滑调度 · 轻点切应用 →"
+            else -> if (compact) "← 桌面 · 调度 · 轻点切应用 →" else "← 桌面 · 上滑调度 · 轻点切应用 →"
         }
-        val hintY = h * 0.64f - (hintPaint.descent() + hintPaint.ascent()) / 2f
+        val hintY = h * (if (compact) 0.65f else 0.64f) - (hintPaint.descent() + hintPaint.ascent()) / 2f
         val origHintColor = hintPaint.color
         if (railFeedbackDir != null) hintPaint.color = accentPaint.color
         canvas.drawText(railText, centerX, hintY, hintPaint)
         hintPaint.color = origHintColor
 
-        // Right: Middle button
+        // Middle button
         if (midPointerId != -1) {
             labelPaint.color = accentPaint.color
         }
-        canvas.drawText("中键", (rightStart + w) * 0.5f, textY, labelPaint)
+        canvas.drawText("中键", (railEnd + midEnd) * 0.5f, textY, labelPaint)
+        labelPaint.color = origLabelColor
+
+        // Optional Right Mouse Button
+        if (showLeftRightButtons) {
+            if (rightBtnPointerId != -1) labelPaint.color = accentPaint.color
+            canvas.drawText("右键", (midEnd + w) * 0.5f, textY, labelPaint)
+            labelPaint.color = origLabelColor
+        }
+    }
+}
+
+/**
+ * Landscape bottom bar: generous wide Left & Right mouse buttons flanking the single-finger
+ * desktop gesture rail (Left 30% | Gesture Rail 40% | Right 30%, 46dp tall).
+ *
+ * Middle and Drag buttons are intentionally omitted for a clean, ergonomic landscape trackpad
+ * (holding Left with one thumb while sliding on the touchpad performs hardware drag natively).
+ */
+@Composable
+fun LandscapeBottomBar(
+    onButton: (btn: Byte, down: Boolean) -> Unit,
+    onGestureSwipe: (dir: Byte) -> Unit,
+    onRailTap: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalPalmPalette.current
+    val shape = RoundedCornerShape(14.dp)
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(46.dp)
+            .clip(shape)
+            .background(p.surface)
+            .border(1.dp, p.hairline, shape),
+    ) {
+        AndroidView(
+            modifier = Modifier.fillMaxSize(),
+            factory = { ctx ->
+                RawLandscapeBottomBarView(ctx).apply {
+                    this.onButton = onButton
+                    this.onGestureSwipe = onGestureSwipe
+                    this.onRailTap = onRailTap
+                    updateStyle(
+                        divider = p.hairline.toArgb(),
+                        highlight = p.accentSoft.toArgb(),
+                        accent = p.accent.toArgb(),
+                        label = p.textSecondary.toArgb(),
+                        muted = p.textMuted.toArgb(),
+                    )
+                }
+            },
+            update = { view ->
+                view.onButton = onButton
+                view.onGestureSwipe = onGestureSwipe
+                view.onRailTap = onRailTap
+                view.updateStyle(
+                    divider = p.hairline.toArgb(),
+                    highlight = p.accentSoft.toArgb(),
+                    accent = p.accent.toArgb(),
+                    label = p.textSecondary.toArgb(),
+                    muted = p.textMuted.toArgb(),
+                )
+            },
+        )
+    }
+}
+
+private class RawLandscapeBottomBarView(context: Context) : View(context) {
+    var onButton: ((Byte, Boolean) -> Unit)? = null
+    var onGestureSwipe: ((Byte) -> Unit)? = null
+    var onRailTap: (() -> Unit)? = null
+
+    private var leftPointerId = -1
+    private var rightPointerId = -1
+    private var railPointerId = -1
+    private var railStartX = 0f
+    private var railStartY = 0f
+    private var railDownMs = 0L
+    private var railFired = false
+    private var railFeedbackDir: Byte? = null
+
+    private val density = context.resources.displayMetrics.density
+    private val dividerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { strokeWidth = 1f * density }
+    private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val pillPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val labelPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 13.5f * density
+        textAlign = Paint.Align.CENTER
+    }
+    private val hintPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textSize = 11.5f * density
+        textAlign = Paint.Align.CENTER
+    }
+    private val pillRect = RectF()
+
+    fun updateStyle(divider: Int, highlight: Int, accent: Int, label: Int, muted: Int) {
+        dividerPaint.color = divider
+        highlightPaint.color = highlight
+        accentPaint.color = accent
+        pillPaint.color = muted
+        labelPaint.color = label
+        hintPaint.color = muted
+        invalidate()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    override fun onTouchEvent(e: MotionEvent): Boolean {
+        val w = width.toFloat()
+        val leftEnd = w * 0.30f
+        val rightStart = w * 0.70f
+
+        when (e.actionMasked) {
+            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                parent?.requestDisallowInterceptTouchEvent(true)
+                val idx = e.actionIndex
+                val id = e.getPointerId(idx)
+                val x = e.getX(idx)
+                val y = e.getY(idx)
+                when {
+                    x < leftEnd -> {
+                        if (leftPointerId == -1) {
+                            leftPointerId = id
+                            onButton?.invoke(ProtocolV2.BTN_LEFT, true)
+                        }
+                    }
+                    x >= rightStart -> {
+                        if (rightPointerId == -1) {
+                            rightPointerId = id
+                            onButton?.invoke(ProtocolV2.BTN_RIGHT, true)
+                        }
+                    }
+                    else -> {
+                        if (railPointerId == -1) {
+                            railPointerId = id
+                            railStartX = x
+                            railStartY = y
+                            railDownMs = System.currentTimeMillis()
+                            railFired = false
+                            railFeedbackDir = null
+                        }
+                    }
+                }
+                invalidate()
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (railPointerId != -1 && !railFired) {
+                    val idx = e.findPointerIndex(railPointerId)
+                    if (idx >= 0) {
+                        val dxDp = (e.getX(idx) - railStartX) / density
+                        val dyDp = (e.getY(idx) - railStartY) / density
+                        val dir = classifyRailSwipe(dxDp, dyDp)
+                        if (dir != null) {
+                            railFired = true
+                            railFeedbackDir = dir
+                            onGestureSwipe?.invoke(dir)
+                            invalidate()
+                        }
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
+                val idx = e.actionIndex
+                val id = e.getPointerId(idx)
+                val nowMs = System.currentTimeMillis()
+                when (id) {
+                    leftPointerId -> {
+                        leftPointerId = -1
+                        onButton?.invoke(ProtocolV2.BTN_LEFT, false)
+                    }
+                    rightPointerId -> {
+                        rightPointerId = -1
+                        onButton?.invoke(ProtocolV2.BTN_RIGHT, false)
+                    }
+                    railPointerId -> {
+                        val dxDp = (e.getX(idx) - railStartX) / density
+                        val dyDp = (e.getY(idx) - railStartY) / density
+                        val wasTap = !railFired && (nowMs - railDownMs) <= 240L && hypot(dxDp.toDouble(), dyDp.toDouble()) < 10.0
+                        railPointerId = -1
+                        railFeedbackDir = null
+                        if (wasTap) {
+                            onRailTap?.invoke()
+                        }
+                    }
+                }
+                invalidate()
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                if (leftPointerId != -1) {
+                    leftPointerId = -1
+                    onButton?.invoke(ProtocolV2.BTN_LEFT, false)
+                }
+                if (rightPointerId != -1) {
+                    rightPointerId = -1
+                    onButton?.invoke(ProtocolV2.BTN_RIGHT, false)
+                }
+                railPointerId = -1
+                railFeedbackDir = null
+                invalidate()
+            }
+        }
+        return true
+    }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val leftEnd = w * 0.30f
+        val rightStart = w * 0.70f
+
+        if (leftPointerId != -1) {
+            canvas.drawRect(0f, 0f, leftEnd, h, highlightPaint)
+        }
+        if (railPointerId != -1) {
+            canvas.drawRect(leftEnd, 0f, rightStart, h, highlightPaint)
+        }
+        if (rightPointerId != -1) {
+            canvas.drawRect(rightStart, 0f, w, h, highlightPaint)
+        }
+
+        val divInset = 10f * density
+        canvas.drawLine(leftEnd, divInset, leftEnd, h - divInset, dividerPaint)
+        canvas.drawLine(rightStart, divInset, rightStart, h - divInset, dividerPaint)
+
+        val textY = h / 2f - (labelPaint.descent() + labelPaint.ascent()) / 2f
+        val origLabelColor = labelPaint.color
+
+        if (leftPointerId != -1) labelPaint.color = accentPaint.color
+        canvas.drawText("左键", leftEnd * 0.5f, textY, labelPaint)
+        labelPaint.color = origLabelColor
+
+        // Center gesture rail indicator + hint
+        val centerX = (leftEnd + rightStart) * 0.5f
+        val pillW = 34f * density
+        val pillH = 3f * density
+        pillRect.set(centerX - pillW * 0.5f, 7f * density, centerX + pillW * 0.5f, 7f * density + pillH)
+        val origPillAlpha = pillPaint.alpha
+        pillPaint.alpha = if (railPointerId != -1) 200 else 95
+        canvas.drawRoundRect(pillRect, pillH, pillH, pillPaint)
+        pillPaint.alpha = origPillAlpha
+
+        val railText = when (railFeedbackDir) {
+            ProtocolV2.DIR_LEFT -> "← 左滑手势"
+            ProtocolV2.DIR_RIGHT -> "右滑手势 →"
+            ProtocolV2.DIR_UP -> "↑ 上滑手势"
+            ProtocolV2.DIR_DOWN -> "↓ 下滑手势"
+            else -> "← 桌面 · 调度 · 轻点切应用 →"
+        }
+        val hintY = h * 0.65f - (hintPaint.descent() + hintPaint.ascent()) / 2f
+        val origHintColor = hintPaint.color
+        if (railFeedbackDir != null) hintPaint.color = accentPaint.color
+        canvas.drawText(railText, centerX, hintY, hintPaint)
+        hintPaint.color = origHintColor
+
+        if (rightPointerId != -1) labelPaint.color = accentPaint.color
+        canvas.drawText("右键", (rightStart + w) * 0.5f, textY, labelPaint)
         labelPaint.color = origLabelColor
     }
 }

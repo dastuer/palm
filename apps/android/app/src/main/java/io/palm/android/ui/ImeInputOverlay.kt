@@ -1,6 +1,7 @@
 package io.palm.android.ui
 
 import android.content.Context
+import android.content.res.Configuration
 import android.text.Editable
 import android.text.InputType
 import android.text.Spanned
@@ -18,6 +19,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.imePadding
@@ -54,6 +56,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -88,6 +91,8 @@ fun ImeInputOverlay(
     modifier: Modifier = Modifier,
 ) {
     val p = LocalPalmPalette.current
+    val config = LocalConfiguration.current
+    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE && config.screenHeightDp < 600
     var draftText by remember { mutableStateOf("") }
     var lastLiveEcho by remember { mutableStateOf("") }
     var isLiveComposing by remember { mutableStateOf(false) }
@@ -105,10 +110,11 @@ fun ImeInputOverlay(
             .fillMaxWidth()
             .background(p.surface)
             .border(1.dp, p.hairline)
+            .displayCutoutPadding()
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+            .padding(horizontal = 10.dp, vertical = if (isLandscape) 5.dp else 8.dp),
+        verticalArrangement = Arrangement.spacedBy(if (isLandscape) 5.dp else 8.dp),
     ) {
         // Row 1: Compact professional accessory strip
         Row(
@@ -180,7 +186,7 @@ fun ImeInputOverlay(
                     AndroidView(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(36.dp),
+                            .height(if (isLandscape) 30.dp else 36.dp),
                         factory = { ctx ->
                             LiveImeEditText(ctx).apply {
                                 applyColors(p.textPrimary.toArgb(), p.textMuted.toArgb())
@@ -235,7 +241,7 @@ fun ImeInputOverlay(
                             .focusRequester(draftFocus),
                         textStyle = TextStyle(color = p.textPrimary, fontSize = 14.sp),
                         cursorBrush = SolidColor(p.accent),
-                        maxLines = 3,
+                        maxLines = if (isLandscape) 1 else 3,
                     )
                 }
 

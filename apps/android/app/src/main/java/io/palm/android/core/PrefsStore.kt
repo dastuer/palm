@@ -10,6 +10,8 @@ import java.util.UUID
 
 enum class ThemeMode { SYSTEM, DARK, LIGHT }
 
+enum class OrientationMode { AUTO, LANDSCAPE, PORTRAIT }
+
 enum class UpdateChannel(val id: String, val label: String, val subtitle: String) {
     STABLE("stable", "稳定版", "仅推送正式发布的稳定版本（推荐）"),
     BETA("beta", "预览版", "包含最新 Beta / RC 预发布版本与正式版"),
@@ -50,6 +52,7 @@ data class AppPrefs(
     val hapticsEnabled: Boolean = true,
     val keepScreenOn: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
+    val orientationMode: OrientationMode = OrientationMode.AUTO,
     val imeLiveMode: Boolean = true,
     val onboardingDismissed: Boolean = false,
     val gestureConflictTipDismissed: Boolean = false,
@@ -100,6 +103,7 @@ class PrefsStore(context: Context) {
             .putBoolean("haptics", next.hapticsEnabled)
             .putBoolean("keep_on", next.keepScreenOn)
             .putString("theme", next.themeMode.name)
+            .putString("orientation_mode", next.orientationMode.name)
             .putBoolean("ime_live", next.imeLiveMode)
             .putBoolean("onboarded", next.onboardingDismissed)
             .putBoolean("conflict_tip_dismissed", next.gestureConflictTipDismissed)
@@ -169,6 +173,9 @@ class PrefsStore(context: Context) {
         keepScreenOn = sp.getBoolean("keep_on", true),
         themeMode = runCatching { ThemeMode.valueOf(sp.getString("theme", "SYSTEM") ?: "SYSTEM") }
             .getOrDefault(ThemeMode.SYSTEM),
+        orientationMode = runCatching {
+            OrientationMode.valueOf(sp.getString("orientation_mode", "AUTO") ?: "AUTO")
+        }.getOrDefault(OrientationMode.AUTO),
         imeLiveMode = sp.getBoolean("ime_live", true),
         onboardingDismissed = sp.getBoolean("onboarded", false),
         gestureConflictTipDismissed = sp.getBoolean("conflict_tip_dismissed", false),

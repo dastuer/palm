@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -46,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import io.palm.android.BuildConfig
 import io.palm.android.core.AppPrefs
 import io.palm.android.core.HostPrefsState
+import io.palm.android.core.OrientationMode
 import io.palm.android.core.ThemeMode
 import io.palm.android.core.UpdateChannel
 import io.palm.android.core.UpdateUiState
@@ -95,12 +98,15 @@ fun SettingsScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(p.canvas)
+            .displayCutoutPadding()
             .statusBarsPadding()
             .navigationBarsPadding(),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         // Top bar
         Row(
             modifier = Modifier
+                .widthIn(max = 680.dp)
                 .fillMaxWidth()
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -118,6 +124,8 @@ fun SettingsScreen(
 
         Column(
             modifier = Modifier
+                .widthIn(max = 680.dp)
+                .fillMaxWidth()
                 .weight(1f)
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 16.dp, vertical = 6.dp),
@@ -303,6 +311,11 @@ fun SettingsScreen(
             }
 
             SettingsCard("体验与外观") {
+                OrientationSelectorRow(
+                    selected = prefs.orientationMode,
+                    onSelect = { m -> onUpdatePrefs { it.copy(orientationMode = m) } },
+                )
+                SettingsDivider()
                 ThemeSelectorRow(
                     selected = prefs.themeMode,
                     onSelect = { m -> onUpdatePrefs { it.copy(themeMode = m) } },
@@ -532,6 +545,55 @@ private fun GestureDropdownRow(
                         onSelect(id)
                     },
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun OrientationSelectorRow(
+    selected: OrientationMode,
+    onSelect: (OrientationMode) -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text("屏幕方向", fontSize = 15.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            listOf(
+                OrientationMode.AUTO to "跟随系统",
+                OrientationMode.LANDSCAPE to "横屏触控",
+                OrientationMode.PORTRAIT to "竖屏锁定",
+            ).forEach { (mode, label) ->
+                val isSelected = selected == mode
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isSelected) p.accentSoft else p.surfaceElevated)
+                        .border(
+                            width = 1.dp,
+                            color = if (isSelected) p.accent else p.hairline,
+                            shape = RoundedCornerShape(10.dp),
+                        )
+                        .clickable { onSelect(mode) }
+                        .padding(vertical = 9.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        fontSize = 13.sp,
+                        color = if (isSelected) p.accent else p.textSecondary,
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                    )
+                }
             }
         }
     }

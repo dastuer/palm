@@ -4,6 +4,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
@@ -30,6 +32,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
@@ -41,6 +44,7 @@ import io.palm.android.core.FileTransferManager
 import io.palm.android.core.GestureEngine
 import io.palm.android.core.HapticCue
 import io.palm.android.core.MdnsDiscovery
+import io.palm.android.core.OrientationMode
 import io.palm.android.core.PairUriParser
 import io.palm.android.core.PalmConnection
 import io.palm.android.core.PrefsStore
@@ -202,15 +206,35 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Optional immersive fullscreen mode to reduce accidental system edge gestures
-            LaunchedEffect(prefs.immersiveFullscreen, showSettings, imeOpen) {
+            // Apply preferred screen orientation (Auto / Landscape / Portrait)
+            LaunchedEffect(prefs.orientationMode) {
+                requestedOrientation = when (prefs.orientationMode) {
+                    OrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                    OrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    OrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+            }
+
+            // Auto-hide status bar in landscape for maximum trackpad height,
+            // and hide both system bars when user enables full immersive mode.
+            val configuration = LocalConfiguration.current
+            val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE &&
+                configuration.screenHeightDp < 600
+            LaunchedEffect(prefs.immersiveFullscreen, isLandscape, showSettings, imeOpen) {
                 val controller = WindowCompat.getInsetsController(window, window.decorView)
                 controller.systemBarsBehavior =
                     WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-                if (prefs.immersiveFullscreen && !showSettings && !imeOpen) {
-                    controller.hide(WindowInsetsCompat.Type.systemBars())
-                } else {
-                    controller.show(WindowInsetsCompat.Type.systemBars())
+                when {
+                    prefs.immersiveFullscreen && !showSettings && !imeOpen -> {
+                        controller.hide(WindowInsetsCompat.Type.systemBars())
+                    }
+                    isLandscape && !showSettings && !imeOpen -> {
+                        controller.hide(WindowInsetsCompat.Type.statusBars())
+                        controller.show(WindowInsetsCompat.Type.navigationBars())
+                    }
+                    else -> {
+                        controller.show(WindowInsetsCompat.Type.systemBars())
+                    }
                 }
             }
 
@@ -497,6 +521,12 @@ class MainActivity : ComponentActivity() {
                         onOpenFileTransfer = {
                             showFileTransfer = true
                             fileTransfer.refreshOffers()
+                        },
+                        onToggleOrientation = {
+                            performHaptic(HapticCue.Tap)
+                            val target = if (isLandscape) OrientationMode.PORTRAIT else OrientationMode.LANDSCAPE
+                            store.updatePrefs { it.copy(orientationMode = target) }
+                            showHud(if (target == OrientationMode.LANDSCAPE) "已切换至横屏触控" else "已切换至竖屏")
                         },
                         onDismiss = { showRemote = false },
                     )

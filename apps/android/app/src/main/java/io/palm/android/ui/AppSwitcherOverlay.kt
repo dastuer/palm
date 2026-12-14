@@ -1,5 +1,6 @@
 package io.palm.android.ui
 
+import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,6 +17,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -37,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -58,6 +61,8 @@ fun AppSwitcherOverlay(
     modifier: Modifier = Modifier,
 ) {
     val p = LocalPalmPalette.current
+    val config = LocalConfiguration.current
+    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE && config.screenHeightDp < 600
     val isMac = hostOs.equals("macos", ignoreCase = true)
     val badgeText = if (isMac) "⌘ 按住中" else "Alt 按住中"
     val stepPx = with(LocalDensity.current) { 38.dp.toPx() }
@@ -68,18 +73,19 @@ fun AppSwitcherOverlay(
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.45f))
             .clickable(onClick = onConfirm)
-            .padding(16.dp),
+            .padding(if (isLandscape) 12.dp else 16.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             modifier = Modifier
+                .widthIn(max = 500.dp)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(24.dp))
+                .clip(RoundedCornerShape(if (isLandscape) 20.dp else 24.dp))
                 .background(p.surface)
-                .border(1.dp, p.accent.copy(alpha = 0.45f), RoundedCornerShape(24.dp))
+                .border(1.dp, p.accent.copy(alpha = 0.45f), RoundedCornerShape(if (isLandscape) 20.dp else 24.dp))
                 .clickable(enabled = false) {}
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(if (isLandscape) 14.dp else 18.dp),
+            verticalArrangement = Arrangement.spacedBy(if (isLandscape) 10.dp else 14.dp),
         ) {
             // Header
             Row(
@@ -142,7 +148,7 @@ fun AppSwitcherOverlay(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(116.dp)
+                    .height(if (isLandscape) 84.dp else 116.dp)
                     .clip(RoundedCornerShape(18.dp))
                     .background(p.trackpad)
                     .border(1.dp, p.hairline, RoundedCornerShape(18.dp))

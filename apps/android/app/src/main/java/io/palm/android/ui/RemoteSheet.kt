@@ -1,5 +1,6 @@
 package io.palm.android.ui
 
+import android.content.res.Configuration
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -37,6 +38,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.ScreenRotation
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.SkipNext
@@ -58,8 +60,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import io.palm.android.core.MediaPlaybackState
@@ -88,11 +92,15 @@ fun RemoteSheet(
     onPullClipboard: () -> Unit,
     pendingFileCount: Int = 0,
     onOpenFileTransfer: () -> Unit,
+    onToggleOrientation: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val p = LocalPalmPalette.current
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     var showFnKeys by remember { mutableStateOf(false) }
+
+    val config = LocalConfiguration.current
+    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE && config.screenHeightDp < 600
 
     val isMac = hostOs.equals("macos", ignoreCase = true)
     val primaryMod = if (isMac) "cmd" else "ctrl"
@@ -112,7 +120,7 @@ fun RemoteSheet(
             ),
             ShortcutItem(
                 "切换应用",
-                if (isMac) "⌘Tab 步进" else "Alt+Tab",
+                if (isMac) "⌘Tab" else "Alt+Tab",
                 Icons.Rounded.Apps,
                 if (isMac) listOf("cmd", "tab") else listOf("alt", "tab"),
                 isAppSwitcher = true,
@@ -138,80 +146,200 @@ fun RemoteSheet(
         containerColor = p.surface,
         contentColor = p.textPrimary,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+        if (isLandscape) {
+            LandscapeRemoteSheetContent(
+                shortcuts = shortcuts,
+                clipboardEnabled = clipboardEnabled,
+                media = media,
+                showFnKeys = showFnKeys,
+                onToggleFnKeys = { showFnKeys = !showFnKeys },
+                onCombo = onCombo,
+                onStartAppSwitcher = {
+                    onDismiss()
+                    onStartAppSwitcher()
+                },
+                onKeyTap = onKeyTap,
+                onMedia = onMedia,
+                onPushAndPasteClipboard = onPushAndPasteClipboard,
+                onPullClipboard = onPullClipboard,
+                onToggleOrientation = {
+                    onDismiss()
+                    onToggleOrientation()
+                },
+            )
+        } else {
+            PortraitRemoteSheetContent(
+                shortcuts = shortcuts,
+                clipboardEnabled = clipboardEnabled,
+                media = media,
+                pendingFileCount = pendingFileCount,
+                showFnKeys = showFnKeys,
+                onToggleFnKeys = { showFnKeys = !showFnKeys },
+                onCombo = onCombo,
+                onStartAppSwitcher = {
+                    onDismiss()
+                    onStartAppSwitcher()
+                },
+                onKeyTap = onKeyTap,
+                onMedia = onMedia,
+                onPushClipboard = onPushClipboard,
+                onPushAndPasteClipboard = onPushAndPasteClipboard,
+                onPullClipboard = onPullClipboard,
+                onOpenFileTransfer = {
+                    onDismiss()
+                    onOpenFileTransfer()
+                },
+                onToggleOrientation = {
+                    onDismiss()
+                    onToggleOrientation()
+                },
+            )
+        }
+    }
+}
+
+@Composable
+private fun LandscapeRemoteSheetContent(
+    shortcuts: List<ShortcutItem>,
+    clipboardEnabled: Boolean,
+    media: MediaPlaybackState,
+    showFnKeys: Boolean,
+    onToggleFnKeys: () -> Unit,
+    onCombo: (List<String>) -> Unit,
+    onStartAppSwitcher: () -> Unit,
+    onKeyTap: (String) -> Unit,
+    onMedia: (String) -> Unit,
+    onPushAndPasteClipboard: () -> Unit,
+    onPullClipboard: () -> Unit,
+    onToggleOrientation: () -> Unit,
+) {
+    val p = LocalPalmPalette.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // Compact header with Orientation toggle & optional F1-F12 drawer chip
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
         ) {
             Text(
                 text = "快捷与遥控",
-                fontSize = 17.sp,
+                fontSize = 15.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = p.textPrimary,
             )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                HeaderChip(
+                    icon = Icons.Rounded.ScreenRotation,
+                    label = "切竖屏",
+                    onClick = onToggleOrientation,
+                )
+                HeaderChip(
+                    label = if (showFnKeys) "收起 F 键" else "F1–F12",
+                    active = showFnKeys,
+                    onClick = onToggleFnKeys,
+                )
+            }
+        }
 
-            // 2 x 4 High-frequency shortcut cards
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        // Streamlined 2-column dashboard: fits completely without scrolling in landscape!
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            // Left: 2 x 4 compact core shortcuts
+            Column(
+                modifier = Modifier.weight(1.12f),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
                 shortcuts.chunked(4).forEach { row ->
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
                         row.forEach { item ->
                             Column(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clip(RoundedCornerShape(14.dp))
+                                    .height(58.dp)
+                                    .clip(RoundedCornerShape(12.dp))
                                     .background(p.surfaceElevated)
-                                    .border(1.dp, p.hairline, RoundedCornerShape(14.dp))
+                                    .border(1.dp, p.hairline, RoundedCornerShape(12.dp))
                                     .clickable {
                                         if (item.isAppSwitcher) {
-                                            onDismiss()
                                             onStartAppSwitcher()
                                         } else {
                                             onCombo(item.keys)
                                         }
                                     }
-                                    .padding(vertical = 12.dp, horizontal = 6.dp),
+                                    .padding(horizontal = 4.dp, vertical = 6.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalArrangement = Arrangement.Center,
                             ) {
                                 Icon(
                                     imageVector = item.icon,
                                     contentDescription = item.title,
                                     tint = p.textPrimary,
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier.size(18.dp),
                                 )
-                                Text(item.title, fontSize = 12.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
-                                Text(item.badge, fontSize = 10.sp, color = p.textMuted)
+                                Spacer(Modifier.height(3.dp))
+                                Text(
+                                    text = item.title,
+                                    fontSize = 11.5.sp,
+                                    color = p.textPrimary,
+                                    fontWeight = FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                         }
                     }
                 }
             }
 
-            // Media & Display Control Deck
+            // Right: Compact Media + Volume/Brightness + Streamlined Clipboard
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(p.surfaceElevated)
-                    .border(1.dp, p.hairline, RoundedCornerShape(16.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.weight(0.88f),
+                verticalArrangement = Arrangement.spacedBy(7.dp),
             ) {
-                val hasTrack = !media.title.isNullOrBlank()
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(13.dp))
+                        .background(p.surfaceElevated)
+                        .border(1.dp, p.hairline, RoundedCornerShape(13.dp))
+                        .padding(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    Text("媒体与亮度", fontSize = 12.sp, color = p.textSecondary, fontWeight = FontWeight.Medium)
+                    val mediaTitle = media.title?.takeIf { it.isNotBlank() }
+                    val statusLine = buildString {
+                        if (mediaTitle != null) {
+                            append(mediaTitle)
+                        } else if (media.isPlaying) {
+                            append(media.appName?.takeIf { it.isNotBlank() } ?: "正在播放")
+                        } else {
+                            append("媒体与音量")
+                        }
+                        if (media.muted) {
+                            append(" · 静音")
+                        } else if (media.volume != null) {
+                            append(" · ${media.volume}%")
+                        }
+                    }
                     Row(
+                        modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
@@ -221,195 +349,436 @@ fun RemoteSheet(
                                 .clip(CircleShape)
                                 .background(if (media.isPlaying) p.success else p.textMuted),
                         )
-                        val statusLabel = buildString {
-                            if (media.isPlaying) {
-                                append("正在播放")
-                                if (!hasTrack && !media.appName.isNullOrBlank()) {
-                                    append(" · ")
-                                    append(media.appName)
-                                }
-                            } else {
-                                append("已暂停")
-                            }
-                            if (media.muted) {
-                                append(" · 已静音")
-                            } else if (media.volume != null) {
-                                append(" · ")
-                                append(media.volume)
-                                append("%")
-                            }
-                        }
                         Text(
-                            text = statusLabel,
+                            text = statusLine,
                             fontSize = 11.sp,
-                            color = if (media.isPlaying) p.textPrimary else p.textMuted,
+                            color = if (media.isPlaying) p.textPrimary else p.textSecondary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
-                }
-                if (hasTrack) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(p.surface)
-                            .border(1.dp, p.hairline, RoundedCornerShape(10.dp))
-                            .padding(horizontal = 10.dp, vertical = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MusicNote,
-                            contentDescription = null,
-                            tint = if (media.isPlaying) p.accent else p.textMuted,
-                            modifier = Modifier.size(16.dp),
-                        )
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = media.title.orEmpty(),
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Medium,
-                                color = p.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            val metaLine = listOfNotNull(
-                                media.artist?.takeIf { it.isNotBlank() },
-                                media.appName?.takeIf { it.isNotBlank() },
-                            ).joinToString(" · ")
-                            if (metaLine.isNotEmpty()) {
-                                Text(
-                                    text = metaLine,
-                                    fontSize = 10.5.sp,
-                                    color = p.textMuted,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                        MediaPill(Icons.Rounded.SkipPrevious, "上一曲", Modifier.weight(1f), height = 34.dp) { onMedia("prev") }
+                        MediaPill(
+                            icon = if (media.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                            desc = if (media.isPlaying) "暂停" else "播放",
+                            modifier = Modifier.weight(1.3f),
+                            height = 34.dp,
+                            emphasized = true,
+                            active = media.isPlaying,
+                        ) { onMedia("play_pause") }
+                        MediaPill(Icons.Rounded.SkipNext, "下一曲", Modifier.weight(1f), height = 34.dp) { onMedia("next") }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    ) {
+                        MediaPill(Icons.AutoMirrored.Rounded.VolumeDown, "音量-", Modifier.weight(1f), height = 34.dp) { onMedia("vol_down") }
+                        MediaPill(
+                            icon = Icons.AutoMirrored.Rounded.VolumeOff,
+                            desc = if (media.muted) "取消静音" else "静音",
+                            modifier = Modifier.weight(1f),
+                            height = 34.dp,
+                            active = media.muted,
+                            activeBg = p.warning.copy(alpha = 0.22f),
+                            activeTint = p.warning,
+                        ) { onMedia("mute") }
+                        MediaPill(Icons.AutoMirrored.Rounded.VolumeUp, "音量+", Modifier.weight(1f), height = 34.dp) { onMedia("vol_up") }
+                        MediaPill(Icons.Rounded.BrightnessLow, "亮度-", Modifier.weight(1f), height = 34.dp) { onMedia("bright_down") }
+                        MediaPill(Icons.Rounded.BrightnessHigh, "亮度+", Modifier.weight(1f), height = 34.dp) { onMedia("bright_up") }
                     }
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    MediaPill(Icons.Rounded.SkipPrevious, "上一曲", Modifier.weight(1f)) { onMedia("prev") }
-                    MediaPill(
-                        icon = if (media.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                        desc = if (media.isPlaying) "暂停" else "播放",
-                        modifier = Modifier.weight(1.3f),
-                        emphasized = true,
-                        active = media.isPlaying,
-                        label = if (media.isPlaying) "暂停" else "播放",
-                    ) { onMedia("play_pause") }
-                    MediaPill(Icons.Rounded.SkipNext, "下一曲", Modifier.weight(1f)) { onMedia("next") }
-                }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    MediaPill(Icons.AutoMirrored.Rounded.VolumeDown, "音量-", Modifier.weight(1f)) { onMedia("vol_down") }
-                    MediaPill(
-                        icon = Icons.AutoMirrored.Rounded.VolumeOff,
-                        desc = if (media.muted) "取消静音" else "静音",
-                        modifier = Modifier.weight(1f),
-                        active = media.muted,
-                        activeBg = p.warning.copy(alpha = 0.22f),
-                        activeTint = p.warning,
-                    ) { onMedia("mute") }
-                    MediaPill(Icons.AutoMirrored.Rounded.VolumeUp, "音量+", Modifier.weight(1f)) { onMedia("vol_up") }
-                    MediaPill(Icons.Rounded.BrightnessLow, "亮度-", Modifier.weight(1f)) { onMedia("bright_down") }
-                    MediaPill(Icons.Rounded.BrightnessHigh, "亮度+", Modifier.weight(1f)) { onMedia("bright_up") }
-                }
-            }
 
-            // Quick Bidirectional File Transfer entry
-            ClipboardActionPill(
-                icon = Icons.Rounded.SwapVert,
-                label = if (pendingFileCount > 0) "文件互传（电脑发来 $pendingFileCount 个文件）" else "文件互传（手机 ↔ 电脑）",
-                emphasized = pendingFileCount > 0,
-                modifier = Modifier.fillMaxWidth(),
-                onClick = {
-                    onDismiss()
-                    onOpenFileTransfer()
-                },
-            )
-
-            // Clipboard Sync Deck
-            if (clipboardEnabled) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    ClipboardActionPill(
-                        icon = Icons.Rounded.ContentPasteGo,
-                        label = "发送手机剪贴板并直接粘贴",
-                        emphasized = true,
-                        modifier = Modifier.fillMaxWidth(),
-                        onClick = onPushAndPasteClipboard,
-                    )
+                if (clipboardEnabled) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
                     ) {
                         ClipboardActionPill(
-                            icon = Icons.Rounded.Upload,
-                            label = "仅发送剪贴板",
-                            modifier = Modifier.weight(1f),
-                            onClick = onPushClipboard,
+                            icon = Icons.Rounded.ContentPasteGo,
+                            label = "粘贴到电脑",
+                            emphasized = true,
+                            height = 38.dp,
+                            modifier = Modifier.weight(1.35f),
+                            onClick = onPushAndPasteClipboard,
                         )
                         ClipboardActionPill(
                             icon = Icons.Rounded.Download,
-                            label = "获取电脑剪贴板",
-                            modifier = Modifier.weight(1f),
+                            label = "获取",
+                            height = 38.dp,
+                            modifier = Modifier.weight(0.85f),
                             onClick = onPullClipboard,
                         )
                     }
                 }
             }
+        }
 
-            // Expandable Function & Navigation Keys
+        // Optional expandable F1-F12 & Nav keys strip
+        if (showFnKeys) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(RoundedCornerShape(12.dp))
                     .background(p.surfaceElevated)
-                    .border(1.dp, p.hairline, RoundedCornerShape(14.dp))
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                    .border(1.dp, p.hairline, RoundedCornerShape(12.dp))
+                    .padding(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { showFnKeys = !showFnKeys },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text("功能键与导航 (F1–F12 / Home / Del)", fontSize = 12.5.sp, color = p.textSecondary, fontWeight = FontWeight.Medium)
-                    Icon(
-                        imageVector = if (showFnKeys) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
-                        contentDescription = null,
-                        tint = p.textSecondary,
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
-                if (showFnKeys) {
-                    val navKeys = listOf("home" to "Home", "end" to "End", "pgup" to "PgUp", "pgdn" to "PgDn", "del" to "Del")
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        navKeys.forEach { (k, lbl) ->
-                            FnPill(lbl, Modifier.weight(1f)) { onKeyTap(k) }
-                        }
+                val navKeys = listOf("home" to "Home", "end" to "End", "pgup" to "PgUp", "pgdn" to "PgDn", "del" to "Del")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                    navKeys.forEach { (k, lbl) ->
+                        FnPill(lbl, Modifier.weight(1f), height = 32.dp) { onKeyTap(k) }
                     }
-                    (1..12).chunked(6).forEach { group ->
-                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            group.forEach { n ->
-                                FnPill("F$n", Modifier.weight(1f)) { onKeyTap("f$n") }
-                            }
+                }
+                (1..12).chunked(6).forEach { group ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                        group.forEach { n ->
+                            FnPill("F$n", Modifier.weight(1f), height = 32.dp) { onKeyTap("f$n") }
                         }
                     }
                 }
             }
-
-            Spacer(Modifier.height(4.dp))
         }
+    }
+}
+
+@Composable
+private fun PortraitRemoteSheetContent(
+    shortcuts: List<ShortcutItem>,
+    clipboardEnabled: Boolean,
+    media: MediaPlaybackState,
+    pendingFileCount: Int,
+    showFnKeys: Boolean,
+    onToggleFnKeys: () -> Unit,
+    onCombo: (List<String>) -> Unit,
+    onStartAppSwitcher: () -> Unit,
+    onKeyTap: (String) -> Unit,
+    onMedia: (String) -> Unit,
+    onPushClipboard: () -> Unit,
+    onPushAndPasteClipboard: () -> Unit,
+    onPullClipboard: () -> Unit,
+    onOpenFileTransfer: () -> Unit,
+    onToggleOrientation: () -> Unit,
+) {
+    val p = LocalPalmPalette.current
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .navigationBarsPadding()
+            .padding(horizontal = 16.dp)
+            .padding(bottom = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = "快捷与遥控",
+                fontSize = 17.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = p.textPrimary,
+            )
+            HeaderChip(
+                icon = Icons.Rounded.ScreenRotation,
+                label = "横屏触控",
+                onClick = onToggleOrientation,
+            )
+        }
+
+        // 2 x 4 High-frequency shortcut cards
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            shortcuts.chunked(4).forEach { row ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    row.forEach { item ->
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(p.surfaceElevated)
+                                .border(1.dp, p.hairline, RoundedCornerShape(14.dp))
+                                .clickable {
+                                    if (item.isAppSwitcher) {
+                                        onStartAppSwitcher()
+                                    } else {
+                                        onCombo(item.keys)
+                                    }
+                                }
+                                .padding(vertical = 12.dp, horizontal = 6.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Icon(
+                                imageVector = item.icon,
+                                contentDescription = item.title,
+                                tint = p.textPrimary,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Text(item.title, fontSize = 12.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+                            Text(item.badge, fontSize = 10.sp, color = p.textMuted)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Media & Display Control Deck
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(p.surfaceElevated)
+                .border(1.dp, p.hairline, RoundedCornerShape(16.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            val hasTrack = !media.title.isNullOrBlank()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("媒体与亮度", fontSize = 12.sp, color = p.textSecondary, fontWeight = FontWeight.Medium)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (media.isPlaying) p.success else p.textMuted),
+                    )
+                    val statusLabel = buildString {
+                        if (media.isPlaying) {
+                            append("正在播放")
+                            if (!hasTrack && !media.appName.isNullOrBlank()) {
+                                append(" · ")
+                                append(media.appName)
+                            }
+                        } else {
+                            append("已暂停")
+                        }
+                        if (media.muted) {
+                            append(" · 已静音")
+                        } else if (media.volume != null) {
+                            append(" · ")
+                            append(media.volume)
+                            append("%")
+                        }
+                    }
+                    Text(
+                        text = statusLabel,
+                        fontSize = 11.sp,
+                        color = if (media.isPlaying) p.textPrimary else p.textMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            if (hasTrack) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(p.surface)
+                        .border(1.dp, p.hairline, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MusicNote,
+                        contentDescription = null,
+                        tint = if (media.isPlaying) p.accent else p.textMuted,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = media.title.orEmpty(),
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = p.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        val metaLine = listOfNotNull(
+                            media.artist?.takeIf { it.isNotBlank() },
+                            media.appName?.takeIf { it.isNotBlank() },
+                        ).joinToString(" · ")
+                        if (metaLine.isNotEmpty()) {
+                            Text(
+                                text = metaLine,
+                                fontSize = 10.5.sp,
+                                color = p.textMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MediaPill(Icons.Rounded.SkipPrevious, "上一曲", Modifier.weight(1f)) { onMedia("prev") }
+                MediaPill(
+                    icon = if (media.isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    desc = if (media.isPlaying) "暂停" else "播放",
+                    modifier = Modifier.weight(1.3f),
+                    emphasized = true,
+                    active = media.isPlaying,
+                    label = if (media.isPlaying) "暂停" else "播放",
+                ) { onMedia("play_pause") }
+                MediaPill(Icons.Rounded.SkipNext, "下一曲", Modifier.weight(1f)) { onMedia("next") }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                MediaPill(Icons.AutoMirrored.Rounded.VolumeDown, "音量-", Modifier.weight(1f)) { onMedia("vol_down") }
+                MediaPill(
+                    icon = Icons.AutoMirrored.Rounded.VolumeOff,
+                    desc = if (media.muted) "取消静音" else "静音",
+                    modifier = Modifier.weight(1f),
+                    active = media.muted,
+                    activeBg = p.warning.copy(alpha = 0.22f),
+                    activeTint = p.warning,
+                ) { onMedia("mute") }
+                MediaPill(Icons.AutoMirrored.Rounded.VolumeUp, "音量+", Modifier.weight(1f)) { onMedia("vol_up") }
+                MediaPill(Icons.Rounded.BrightnessLow, "亮度-", Modifier.weight(1f)) { onMedia("bright_down") }
+                MediaPill(Icons.Rounded.BrightnessHigh, "亮度+", Modifier.weight(1f)) { onMedia("bright_up") }
+            }
+        }
+
+        // Quick Bidirectional File Transfer entry
+        ClipboardActionPill(
+            icon = Icons.Rounded.SwapVert,
+            label = if (pendingFileCount > 0) "文件互传（电脑发来 $pendingFileCount 个文件）" else "文件互传（手机 ↔ 电脑）",
+            emphasized = pendingFileCount > 0,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = onOpenFileTransfer,
+        )
+
+        // Clipboard Sync Deck
+        if (clipboardEnabled) {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                ClipboardActionPill(
+                    icon = Icons.Rounded.ContentPasteGo,
+                    label = "发送手机剪贴板并直接粘贴",
+                    emphasized = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onPushAndPasteClipboard,
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    ClipboardActionPill(
+                        icon = Icons.Rounded.Upload,
+                        label = "仅发送剪贴板",
+                        modifier = Modifier.weight(1f),
+                        onClick = onPushClipboard,
+                    )
+                    ClipboardActionPill(
+                        icon = Icons.Rounded.Download,
+                        label = "获取电脑剪贴板",
+                        modifier = Modifier.weight(1f),
+                        onClick = onPullClipboard,
+                    )
+                }
+            }
+        }
+
+        // Expandable Function & Navigation Keys
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(p.surfaceElevated)
+                .border(1.dp, p.hairline, RoundedCornerShape(14.dp))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onToggleFnKeys),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text("功能键与导航 (F1–F12 / Home / Del)", fontSize = 12.5.sp, color = p.textSecondary, fontWeight = FontWeight.Medium)
+                Icon(
+                    imageVector = if (showFnKeys) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                    contentDescription = null,
+                    tint = p.textSecondary,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
+            if (showFnKeys) {
+                val navKeys = listOf("home" to "Home", "end" to "End", "pgup" to "PgUp", "pgdn" to "PgDn", "del" to "Del")
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    navKeys.forEach { (k, lbl) ->
+                        FnPill(lbl, Modifier.weight(1f)) { onKeyTap(k) }
+                    }
+                }
+                (1..12).chunked(6).forEach { group ->
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        group.forEach { n ->
+                            FnPill("F$n", Modifier.weight(1f)) { onKeyTap("f$n") }
+                        }
+                    }
+                }
+            }
+        }
+
+        Spacer(Modifier.height(4.dp))
+    }
+}
+
+@Composable
+private fun HeaderChip(
+    label: String,
+    icon: ImageVector? = null,
+    active: Boolean = false,
+    onClick: () -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    Row(
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (active) p.accentSoft else p.surfaceElevated)
+            .border(1.dp, if (active) p.accent.copy(alpha = 0.5f) else p.hairline, RoundedCornerShape(999.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = label,
+                tint = if (active) p.accent else p.textSecondary,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            text = label,
+            fontSize = 11.5.sp,
+            fontWeight = FontWeight.Medium,
+            color = if (active) p.accent else p.textSecondary,
+        )
     }
 }
 
@@ -418,6 +787,7 @@ private fun MediaPill(
     icon: ImageVector,
     desc: String,
     modifier: Modifier = Modifier,
+    height: Dp = 44.dp,
     emphasized: Boolean = false,
     active: Boolean = false,
     label: String? = null,
@@ -438,11 +808,11 @@ private fun MediaPill(
     }
     Row(
         modifier = modifier
-            .height(44.dp)
-            .clip(RoundedCornerShape(12.dp))
+            .height(height)
+            .clip(RoundedCornerShape(10.dp))
             .background(bg)
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp),
+            .padding(horizontal = 6.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -450,7 +820,7 @@ private fun MediaPill(
             imageVector = icon,
             contentDescription = desc,
             tint = tint,
-            modifier = Modifier.size(20.dp),
+            modifier = Modifier.size(if (height < 40.dp) 18.dp else 20.dp),
         )
         if (label != null) {
             Spacer(Modifier.width(4.dp))
@@ -469,6 +839,7 @@ private fun ClipboardActionPill(
     icon: ImageVector,
     label: String,
     modifier: Modifier = Modifier,
+    height: Dp = 46.dp,
     emphasized: Boolean = false,
     onClick: () -> Unit,
 ) {
@@ -478,32 +849,39 @@ private fun ClipboardActionPill(
     val fg = if (emphasized) p.accent else p.textPrimary
     Row(
         modifier = modifier
-            .height(46.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .height(height)
+            .clip(RoundedCornerShape(12.dp))
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(14.dp))
+            .border(1.dp, border, RoundedCornerShape(12.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {
-        Icon(icon, contentDescription = label, tint = p.accent, modifier = Modifier.size(18.dp))
-        Spacer(Modifier.size(6.dp))
+        Icon(icon, contentDescription = label, tint = p.accent, modifier = Modifier.size(17.dp))
+        Spacer(Modifier.size(5.dp))
         Text(
             label,
-            fontSize = 12.5.sp,
+            fontSize = 12.sp,
             color = fg,
             fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
 
 @Composable
-private fun FnPill(label: String, modifier: Modifier = Modifier, onClick: () -> Unit) {
+private fun FnPill(
+    label: String,
+    modifier: Modifier = Modifier,
+    height: Dp = 36.dp,
+    onClick: () -> Unit,
+) {
     val p = LocalPalmPalette.current
     Box(
         modifier = modifier
-            .height(36.dp)
+            .height(height)
             .clip(RoundedCornerShape(9.dp))
             .background(p.surface)
             .clickable(onClick = onClick),

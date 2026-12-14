@@ -250,7 +250,7 @@ final class UpdateManager: ObservableObject {
     }
 
     var bundleVersion: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.1"
     }
 
     var visibleBannerRelease: ReleaseInfo? {
