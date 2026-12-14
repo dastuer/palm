@@ -63,6 +63,18 @@ private val GESTURE_OPTIONS = listOf(
     "none" to "无动作",
 )
 
+data class HostPrefsPatch(
+    val naturalScroll: Boolean? = null,
+    val g3Up: String? = null,
+    val g3Down: String? = null,
+    val g3Left: String? = null,
+    val g3Right: String? = null,
+    val g4Up: String? = null,
+    val g4Down: String? = null,
+    val g4Left: String? = null,
+    val g4Right: String? = null,
+)
+
 @Composable
 fun SettingsScreen(
     prefs: AppPrefs,
@@ -70,13 +82,8 @@ fun SettingsScreen(
     isConnected: Boolean,
     updateState: UpdateUiState,
     onUpdatePrefs: ((AppPrefs) -> AppPrefs) -> Unit,
-    onUpdateHostPrefs: (
-        naturalScroll: Boolean?,
-        g3Up: String?,
-        g3Down: String?,
-        g3Left: String?,
-        g3Right: String?,
-    ) -> Unit,
+    onUpdateHostPrefs: (HostPrefsPatch) -> Unit,
+    onOpenSystemGestureSettings: () -> Unit,
     onCheckUpdates: () -> Unit,
     onOpenUpdateDialog: () -> Unit,
     onBack: () -> Unit,
@@ -145,7 +152,7 @@ fun SettingsScreen(
                     subtitle = if (isConnected) "内容跟随手指方向滚动（同步至电脑）" else "连接电脑后可同步此设置",
                     checked = hostPrefs.naturalScroll,
                     enabled = isConnected,
-                    onChecked = { v -> onUpdateHostPrefs(v, null, null, null, null) },
+                    onChecked = { v -> onUpdateHostPrefs(HostPrefsPatch(naturalScroll = v)) },
                 )
             }
 
@@ -185,6 +192,51 @@ fun SettingsScreen(
                 }
                 SettingsDivider()
                 SwitchRow(
+                    title = "防冲突单指手势栏（推荐）",
+                    subtitle = "触控板下方显示拖拽键、单指四向桌面轨与中键，彻底绕开安卓三指截屏/分屏",
+                    checked = prefs.showGestureBar,
+                    onChecked = { v -> onUpdatePrefs { it.copy(showGestureBar = v) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "三指轻点中键",
+                    subtitle = "三指轻点触发鼠标中键（部分机型需关闭系统三指手势）",
+                    checked = prefs.threeFingerMiddleClick,
+                    onChecked = { v -> onUpdatePrefs { it.copy(threeFingerMiddleClick = v) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "三指拖拽",
+                    subtitle = "三指直接拖动窗口（若触发系统截屏，建议改用防冲突手势栏的「拖拽」键）",
+                    checked = prefs.threeFingerDrag,
+                    onChecked = { v -> onUpdatePrefs { it.copy(threeFingerDrag = v) } },
+                )
+                SettingsDivider()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable(onClick = onOpenSystemGestureSettings)
+                        .padding(vertical = 11.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            "关闭手机系统三指截屏 / 分屏",
+                            fontSize = 14.5.sp,
+                            color = p.textPrimary,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            "如需原生三指/四指触控，可前往手机系统设置关闭三指截屏与三指分屏",
+                            fontSize = 12.sp,
+                            color = p.textSecondary,
+                        )
+                    }
+                    Text("去设置", fontSize = 13.sp, color = p.accent, fontWeight = FontWeight.Medium)
+                }
+                SettingsDivider()
+                SwitchRow(
                     title = "双指捏合缩放",
                     subtitle = "双指相向捏合或张开时缩放页面（关闭后双指仅用于滚动）",
                     checked = prefs.pinchToZoom,
@@ -192,28 +244,61 @@ fun SettingsScreen(
                 )
                 SettingsDivider()
                 SwitchRow(
-                    title = "显示底部左右键条",
-                    subtitle = "在触控板下方增加一条紧凑的左右键按压条",
+                    title = if (prefs.showGestureBar) "显示底部左右键条" else "显示底部左/中/右键条",
+                    subtitle = if (prefs.showGestureBar) {
+                        "在触控板下方增加紧凑的左/右键按压条（中键已位于手势栏）"
+                    } else {
+                        "在触控板下方增加紧凑的左/中/右键按压条（支持按住拖拽）"
+                    },
                     checked = prefs.showClickBar,
                     onChecked = { v -> onUpdatePrefs { it.copy(showClickBar = v) } },
                 )
+                SettingsDivider()
+                SwitchRow(
+                    title = "实体音量键控制电脑音量",
+                    subtitle = "连接电脑时，直接按手机侧边音量键调节电脑音量（支持长按连发）",
+                    checked = prefs.volumeKeysControlHost,
+                    onChecked = { v -> onUpdatePrefs { it.copy(volumeKeysControlHost = v) } },
+                )
             }
 
-            SettingsCard("三指手势（同步至电脑）") {
-                GestureDropdownRow("三指上滑", hostPrefs.g3Up, isConnected) {
-                    onUpdateHostPrefs(null, it, null, null, null)
+            if (!prefs.threeFingerDrag) {
+                SettingsCard("三指手势（同步至电脑）") {
+                    GestureDropdownRow("三指上滑", hostPrefs.g3Up, isConnected) {
+                        onUpdateHostPrefs(HostPrefsPatch(g3Up = it))
+                    }
+                    SettingsDivider()
+                    GestureDropdownRow("三指下滑", hostPrefs.g3Down, isConnected) {
+                        onUpdateHostPrefs(HostPrefsPatch(g3Down = it))
+                    }
+                    SettingsDivider()
+                    GestureDropdownRow("三指左滑", hostPrefs.g3Left, isConnected) {
+                        onUpdateHostPrefs(HostPrefsPatch(g3Left = it))
+                    }
+                    SettingsDivider()
+                    GestureDropdownRow("三指右滑", hostPrefs.g3Right, isConnected) {
+                        onUpdateHostPrefs(HostPrefsPatch(g3Right = it))
+                    }
+                }
+            }
+
+            SettingsCard(
+                if (prefs.threeFingerDrag) "四指手势（已接管桌面手势，同步至电脑）" else "四指手势（同步至电脑）",
+            ) {
+                GestureDropdownRow("四指上滑", hostPrefs.g4Up, isConnected) {
+                    onUpdateHostPrefs(HostPrefsPatch(g4Up = it))
                 }
                 SettingsDivider()
-                GestureDropdownRow("三指下滑", hostPrefs.g3Down, isConnected) {
-                    onUpdateHostPrefs(null, null, it, null, null)
+                GestureDropdownRow("四指下滑", hostPrefs.g4Down, isConnected) {
+                    onUpdateHostPrefs(HostPrefsPatch(g4Down = it))
                 }
                 SettingsDivider()
-                GestureDropdownRow("三指左滑", hostPrefs.g3Left, isConnected) {
-                    onUpdateHostPrefs(null, null, null, it, null)
+                GestureDropdownRow("四指左滑", hostPrefs.g4Left, isConnected) {
+                    onUpdateHostPrefs(HostPrefsPatch(g4Left = it))
                 }
                 SettingsDivider()
-                GestureDropdownRow("三指右滑", hostPrefs.g3Right, isConnected) {
-                    onUpdateHostPrefs(null, null, null, null, it)
+                GestureDropdownRow("四指右滑", hostPrefs.g4Right, isConnected) {
+                    onUpdateHostPrefs(HostPrefsPatch(g4Right = it))
                 }
             }
 
@@ -235,6 +320,13 @@ fun SettingsScreen(
                     subtitle = "防止作为触控板使用时手机自动锁屏断连",
                     checked = prefs.keepScreenOn,
                     onChecked = { v -> onUpdatePrefs { it.copy(keepScreenOn = v) } },
+                )
+                SettingsDivider()
+                SwitchRow(
+                    title = "沉浸全屏防误触",
+                    subtitle = "触控时隐藏状态栏与导航栏，减少边缘误触系统手势",
+                    checked = prefs.immersiveFullscreen,
+                    onChecked = { v -> onUpdatePrefs { it.copy(immersiveFullscreen = v) } },
                 )
             }
 

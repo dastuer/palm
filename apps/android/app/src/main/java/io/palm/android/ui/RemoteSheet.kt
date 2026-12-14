@@ -28,6 +28,7 @@ import androidx.compose.material.icons.rounded.BrightnessHigh
 import androidx.compose.material.icons.rounded.BrightnessLow
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.ContentPasteGo
 import androidx.compose.material.icons.rounded.Crop
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
@@ -40,6 +41,7 @@ import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -68,6 +70,7 @@ private data class ShortcutItem(
     val badge: String,
     val icon: ImageVector,
     val keys: List<String>,
+    val isAppSwitcher: Boolean = false,
 )
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -77,10 +80,14 @@ fun RemoteSheet(
     clipboardEnabled: Boolean,
     media: MediaPlaybackState,
     onCombo: (List<String>) -> Unit,
+    onStartAppSwitcher: () -> Unit,
     onKeyTap: (String) -> Unit,
     onMedia: (String) -> Unit,
     onPushClipboard: () -> Unit,
+    onPushAndPasteClipboard: () -> Unit,
     onPullClipboard: () -> Unit,
+    pendingFileCount: Int = 0,
+    onOpenFileTransfer: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val p = LocalPalmPalette.current
@@ -105,9 +112,10 @@ fun RemoteSheet(
             ),
             ShortcutItem(
                 "切换应用",
-                if (isMac) "⌘Tab" else "Alt+Tab",
+                if (isMac) "⌘Tab 步进" else "Alt+Tab",
                 Icons.Rounded.Apps,
                 if (isMac) listOf("cmd", "tab") else listOf("alt", "tab"),
+                isAppSwitcher = true,
             ),
             ShortcutItem(
                 "截屏",
@@ -160,7 +168,14 @@ fun RemoteSheet(
                                     .clip(RoundedCornerShape(14.dp))
                                     .background(p.surfaceElevated)
                                     .border(1.dp, p.hairline, RoundedCornerShape(14.dp))
-                                    .clickable { onCombo(item.keys) }
+                                    .clickable {
+                                        if (item.isAppSwitcher) {
+                                            onDismiss()
+                                            onStartAppSwitcher()
+                                        } else {
+                                            onCombo(item.keys)
+                                        }
+                                    }
                                     .padding(vertical = 12.dp, horizontal = 6.dp),
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -309,24 +324,45 @@ fun RemoteSheet(
                 }
             }
 
-            // Clipboard Sync Row
+            // Quick Bidirectional File Transfer entry
+            ClipboardActionPill(
+                icon = Icons.Rounded.SwapVert,
+                label = if (pendingFileCount > 0) "文件互传（电脑发来 $pendingFileCount 个文件）" else "文件互传（手机 ↔ 电脑）",
+                emphasized = pendingFileCount > 0,
+                modifier = Modifier.fillMaxWidth(),
+                onClick = {
+                    onDismiss()
+                    onOpenFileTransfer()
+                },
+            )
+
+            // Clipboard Sync Deck
             if (clipboardEnabled) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     ClipboardActionPill(
-                        icon = Icons.Rounded.Upload,
-                        label = "发送手机剪贴板",
-                        modifier = Modifier.weight(1f),
-                        onClick = onPushClipboard,
+                        icon = Icons.Rounded.ContentPasteGo,
+                        label = "发送手机剪贴板并直接粘贴",
+                        emphasized = true,
+                        modifier = Modifier.fillMaxWidth(),
+                        onClick = onPushAndPasteClipboard,
                     )
-                    ClipboardActionPill(
-                        icon = Icons.Rounded.Download,
-                        label = "获取电脑剪贴板",
-                        modifier = Modifier.weight(1f),
-                        onClick = onPullClipboard,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        ClipboardActionPill(
+                            icon = Icons.Rounded.Upload,
+                            label = "仅发送剪贴板",
+                            modifier = Modifier.weight(1f),
+                            onClick = onPushClipboard,
+                        )
+                        ClipboardActionPill(
+                            icon = Icons.Rounded.Download,
+                            label = "获取电脑剪贴板",
+                            modifier = Modifier.weight(1f),
+                            onClick = onPullClipboard,
+                        )
+                    }
                 }
             }
 
@@ -433,15 +469,19 @@ private fun ClipboardActionPill(
     icon: ImageVector,
     label: String,
     modifier: Modifier = Modifier,
+    emphasized: Boolean = false,
     onClick: () -> Unit,
 ) {
     val p = LocalPalmPalette.current
+    val bg = if (emphasized) p.accentSoft else p.surfaceElevated
+    val border = if (emphasized) p.accent.copy(alpha = 0.45f) else p.hairline
+    val fg = if (emphasized) p.accent else p.textPrimary
     Row(
         modifier = modifier
             .height(46.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(p.surfaceElevated)
-            .border(1.dp, p.hairline, RoundedCornerShape(14.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(14.dp))
             .clickable(onClick = onClick)
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -449,7 +489,12 @@ private fun ClipboardActionPill(
     ) {
         Icon(icon, contentDescription = label, tint = p.accent, modifier = Modifier.size(18.dp))
         Spacer(Modifier.size(6.dp))
-        Text(label, fontSize = 12.5.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+        Text(
+            label,
+            fontSize = 12.5.sp,
+            color = fg,
+            fontWeight = if (emphasized) FontWeight.SemiBold else FontWeight.Medium,
+        )
     }
 }
 

@@ -2,6 +2,61 @@ import AppKit
 import Combine
 import SwiftUI
 
+/// Lightweight transparent overlay on `NSStatusBarButton` that accepts Finder file drags
+/// directly onto the menu bar icon while forwarding normal clicks to toggle the popover.
+@MainActor
+private final class StatusBarDropOverlay: NSView {
+    var onClick: (() -> Void)?
+    var onDropFiles: (([URL]) -> Void)?
+    weak var ownerButton: NSStatusBarButton?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        registerForDraggedTypes([.fileURL])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        onClick?()
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        onClick?()
+    }
+
+    override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+        let urls = extractFileURLs(from: sender.draggingPasteboard)
+        guard !urls.isEmpty else { return [] }
+        ownerButton?.highlight(true)
+        return .copy
+    }
+
+    override func draggingExited(_ sender: NSDraggingInfo?) {
+        ownerButton?.highlight(false)
+    }
+
+    override func draggingEnded(_ sender: NSDraggingInfo) {
+        ownerButton?.highlight(false)
+    }
+
+    override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+        ownerButton?.highlight(false)
+        let urls = extractFileURLs(from: sender.draggingPasteboard)
+        guard !urls.isEmpty else { return false }
+        onDropFiles?(urls)
+        return true
+    }
+
+    private func extractFileURLs(from pb: NSPasteboard) -> [URL] {
+        let objs = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        return (objs as? [URL]) ?? []
+    }
+}
+
 /// Drives `PopoverView` dynamically inside an `NSPopover` so max-height updates
 /// smoothly whenever the popover opens on a different screen.
 @MainActor
@@ -25,10 +80,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var resignActiveObserver: NSObjectProtocol?
     private var lastContentHeight: CGFloat = 320
     private var pendingHeightUpdate = false
+    private var pendingLaunchShareURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         // Pure menu bar companion by default (no Dock clutter).
         NSApp.setActivationPolicy(.accessory)
+        NSApp.servicesProvider = self
         setupMainMenu()
 
         model.updater.onReadyToPrompt = { [weak self] _ in
@@ -38,6 +95,76 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         setupStatusItem()
         setupPopover()
         observeStatusSymbol()
+        registerFinderIntegrationsInBackground()
+
+        if !pendingLaunchShareURLs.isEmpty {
+            let queued = pendingLaunchShareURLs
+            pendingLaunchShareURLs.removeAll()
+            handleIncomingShareURLs(queued)
+        }
+    }
+
+    private func registerFinderIntegrationsInBackground() {
+        let appURL = Bundle.main.bundleURL
+        guard appURL.pathExtension.lowercased() == "app" else { return }
+        let extURL = appURL.appendingPathComponent("Contents/PlugIns/PalmShare.appex")
+        guard FileManager.default.fileExists(atPath: extURL.path) else { return }
+
+        Task.detached(priority: .utility) {
+            let add = Process()
+            add.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+            add.arguments = ["-a", extURL.path]
+            try? add.run()
+            add.waitUntilExit()
+
+            let enable = Process()
+            enable.executableURL = URL(fileURLWithPath: "/usr/bin/pluginkit")
+            enable.arguments = ["-e", "use", "-i", "io.palm.macos.share"]
+            try? enable.run()
+            enable.waitUntilExit()
+        }
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        let fileURLs = urls.filter { $0.isFileURL }
+        guard !fileURLs.isEmpty else { return }
+        handleIncomingShareURLs(fileURLs)
+    }
+
+    func application(_ sender: NSApplication, openFiles filenames: [String]) {
+        let urls = filenames.map { URL(fileURLWithPath: $0) }
+        guard !urls.isEmpty else {
+            sender.reply(toOpenOrPrint: .failure)
+            return
+        }
+        handleIncomingShareURLs(urls)
+        sender.reply(toOpenOrPrint: .success)
+    }
+
+    /// Finder Right-Click -> Services / Quick Actions ("通过 Palm 发送到手机") entry point.
+    @objc func sendFilesToPhone(
+        _ pboard: NSPasteboard,
+        userData: String?,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        let objs = pboard.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true])
+        let urls = (objs as? [URL]) ?? []
+        guard !urls.isEmpty else {
+            error.pointee = "未找到可发送的文件" as NSString
+            return
+        }
+        handleIncomingShareURLs(urls)
+    }
+
+    private func handleIncomingShareURLs(_ urls: [URL]) {
+        guard popover != nil else {
+            pendingLaunchShareURLs.append(contentsOf: urls)
+            return
+        }
+        model.sendFiles(urls: urls)
+        if !popover.isShown {
+            togglePopover(nil)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -121,6 +248,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         button.action = #selector(togglePopover(_:))
         button.sendAction(on: [.leftMouseDown, .rightMouseDown])
         updateStatusIcon(symbolName: model.menuBarSymbol)
+
+        let dropOverlay = StatusBarDropOverlay(frame: button.bounds)
+        dropOverlay.autoresizingMask = [.width, .height]
+        dropOverlay.ownerButton = button
+        dropOverlay.onClick = { [weak self] in
+            self?.togglePopover(nil)
+        }
+        dropOverlay.onDropFiles = { [weak self] urls in
+            guard let self else { return }
+            self.model.sendFiles(urls: urls)
+            if !self.popover.isShown {
+                self.togglePopover(nil)
+            }
+        }
+        button.addSubview(dropOverlay)
     }
 
     private func setupPopover() {
@@ -132,6 +274,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             },
             onOpenUpdatePrompt: { [weak self] in
                 self?.openUpdatePromptWindow()
+            },
+            onPickFilesToSend: { [weak self] in
+                self?.openFilePickerToSend()
             },
             onHeightChange: { [weak self] height in
                 self?.applyPopoverHeight(height)
@@ -273,6 +418,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let observer = resignActiveObserver {
             NotificationCenter.default.removeObserver(observer)
             resignActiveObserver = nil
+        }
+    }
+
+    // MARK: - File Picker for Sending Files to Phone
+
+    private func openFilePickerToSend() {
+        popover.performClose(nil)
+
+        let panel = NSOpenPanel()
+        panel.title = "选择要发送到手机的文件"
+        panel.prompt = "发送到手机"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = true
+
+        NSApp.activate(ignoringOtherApps: true)
+        let response = panel.runModal()
+        if response == .OK, !panel.urls.isEmpty {
+            model.sendFiles(urls: panel.urls)
+            if !popover.isShown {
+                togglePopover(nil)
+            }
         }
     }
 

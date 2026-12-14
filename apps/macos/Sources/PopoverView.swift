@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 private struct HeaderHeightKey: PreferenceKey {
     static var defaultValue: CGFloat = 0
@@ -29,6 +30,123 @@ private struct HeightReader<Key: PreferenceKey>: View where Key.Value == CGFloat
     }
 }
 
+private struct PalmActionButtonStyle: ButtonStyle {
+    enum Variant {
+        case prominent
+        case secondary
+        case destructive
+    }
+
+    var variant: Variant = .secondary
+    var tint: Color = .accentColor
+    var height: CGFloat = 28
+    var horizontalPadding: CGFloat = 10
+    var expand: Bool = false
+
+    func makeBody(configuration: Configuration) -> some View {
+        PalmActionButtonBody(
+            configuration: configuration,
+            variant: variant,
+            tint: tint,
+            height: height,
+            horizontalPadding: horizontalPadding,
+            expand: expand
+        )
+    }
+
+    private struct PalmActionButtonBody: View {
+        let configuration: Configuration
+        let variant: Variant
+        let tint: Color
+        let height: CGFloat
+        let horizontalPadding: CGFloat
+        let expand: Bool
+        @State private var hovered = false
+
+        var body: some View {
+            let fg: Color = {
+                switch variant {
+                case .prominent, .destructive: return .white
+                case .secondary: return .primary
+                }
+            }()
+            let bg: Color = {
+                let base: Color
+                switch variant {
+                case .prominent: base = tint
+                case .destructive: base = .red
+                case .secondary: base = Color.primary.opacity(hovered ? 0.13 : 0.085)
+                }
+                if variant == .secondary { return base }
+                return base.opacity(configuration.isPressed ? 0.78 : (hovered ? 0.92 : 1.0))
+            }()
+
+            configuration.label
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(fg)
+                .padding(.horizontal, horizontalPadding)
+                .frame(maxWidth: expand ? .infinity : nil)
+                .frame(height: height)
+                .background(bg, in: RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .strokeBorder(
+                            variant == .secondary ? Color.primary.opacity(0.11) : Color.white.opacity(0.14),
+                            lineWidth: 0.75
+                        )
+                )
+                .opacity(configuration.isPressed && variant == .secondary ? 0.72 : 1.0)
+                .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                .onHover { hovered = $0 }
+        }
+    }
+}
+
+private struct PalmIconButtonStyle: ButtonStyle {
+    var size: CGFloat = 28
+    var tint: Color = .secondary
+    var filled: Bool = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        PalmIconButtonBody(
+            configuration: configuration,
+            size: size,
+            tint: tint,
+            filled: filled
+        )
+    }
+
+    private struct PalmIconButtonBody: View {
+        let configuration: Configuration
+        let size: CGFloat
+        let tint: Color
+        let filled: Bool
+        @State private var hovered = false
+
+        var body: some View {
+            let bgOpacity: Double = {
+                if configuration.isPressed { return 0.17 }
+                if hovered { return filled ? 0.14 : 0.10 }
+                return filled ? 0.085 : 0.0
+            }()
+
+            configuration.label
+                .foregroundStyle(hovered && tint == .secondary ? Color.primary : tint)
+                .frame(width: size, height: size)
+                .background(
+                    Color.primary.opacity(bgOpacity),
+                    in: RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7.5, style: .continuous)
+                        .strokeBorder(Color.primary.opacity(filled ? 0.11 : 0.0), lineWidth: 0.75)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7.5, style: .continuous))
+                .onHover { hovered = $0 }
+        }
+    }
+}
+
 struct PopoverView: View {
     static let width: CGFloat = 344
 
@@ -36,9 +154,11 @@ struct PopoverView: View {
     @ObservedObject var layoutState: PopoverLayoutState
     var onOpenSettings: () -> Void
     var onOpenUpdatePrompt: () -> Void
+    var onPickFilesToSend: () -> Void
     var onHeightChange: (CGFloat) -> Void
 
     @State private var showQR: Bool = false
+    @State private var isDroppingFiles: Bool = false
     @State private var armedRevokeId: String?
     @State private var headerHeight: CGFloat = 0
     @State private var middleHeight: CGFloat = 0
@@ -145,6 +265,10 @@ struct PopoverView: View {
                     activeSessionCard(active, paused: snap.paused)
                 }
 
+                if snap.active != nil || !snap.transfers.isEmpty || !snap.devices.isEmpty {
+                    fileTransferCard(snap)
+                }
+
                 qrPairingCard(snap)
 
                 pairedDevicesCard(snap.devices)
@@ -217,11 +341,9 @@ struct PopoverView: View {
                     model.togglePause()
                 } label: {
                     Image(systemName: snap.paused ? "play.fill" : "pause.fill")
-                        .font(.system(size: 12, weight: .semibold))
-                        .frame(width: 28, height: 28)
+                        .font(.system(size: 13, weight: .semibold))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(PalmIconButtonStyle(size: 30, tint: .primary, filled: true))
                 .help(snap.paused ? "恢复接收手机控制" : "暂时停止接收控制")
             }
         }
@@ -279,21 +401,21 @@ struct PopoverView: View {
                 Button {
                     model.openAccessibilitySettings()
                 } label: {
-                    Label("打开辅助功能设置", systemImage: "gearshape.2")
-                        .frame(maxWidth: .infinity)
+                    HStack(spacing: 5) {
+                        Image(systemName: "gearshape.2")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("打开辅助功能设置")
+                    }
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.orange)
-                .controlSize(.small)
+                .buttonStyle(PalmActionButtonStyle(variant: .prominent, tint: .orange, height: 30, expand: true))
 
                 Button {
                     model.revealAppInFinder()
                 } label: {
                     Image(systemName: "folder")
-                        .frame(width: 22)
+                        .font(.system(size: 13, weight: .medium))
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+                .buttonStyle(PalmIconButtonStyle(size: 30, tint: .primary, filled: true))
                 .help("在访达中定位 Palm.app（便于拖入辅助功能列表）")
             }
         }
@@ -374,24 +496,21 @@ struct PopoverView: View {
                     Button("安装") {
                         onOpenUpdatePrompt()
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.green)
-                    .controlSize(.mini)
+                    .buttonStyle(PalmActionButtonStyle(variant: .prominent, tint: .green, height: 26, horizontalPadding: 10))
                 } else if case .downloading = state {
                     Button("查看") {
                         onOpenSettings()
                     }
-                    .controlSize(.mini)
+                    .buttonStyle(PalmActionButtonStyle(variant: .secondary, height: 26, horizontalPadding: 10))
                 } else if case .preparing = state {
-                    ProgressView().controlSize(.mini)
+                    ProgressView().controlSize(.small)
                 } else if case .installing = state {
-                    ProgressView().controlSize(.mini)
+                    ProgressView().controlSize(.small)
                 } else {
                     Button("下载") {
                         model.downloadUpdate(release)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.mini)
+                    .buttonStyle(PalmActionButtonStyle(variant: .prominent, tint: .accentColor, height: 26, horizontalPadding: 10))
                 }
 
                 if case .installing = state {
@@ -401,10 +520,9 @@ struct PopoverView: View {
                         model.updater.ignoreVersion(release.version)
                     } label: {
                         Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.secondary)
+                            .font(.system(size: 11, weight: .semibold))
                     }
-                    .buttonStyle(.plain)
+                    .buttonStyle(PalmIconButtonStyle(size: 24, tint: .secondary, filled: false))
                     .help("忽略此版本提示")
                 }
             }
@@ -449,16 +567,12 @@ struct PopoverView: View {
                 Button("拒绝", role: .destructive) {
                     model.rejectPair(requestId: req.request_id)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.regular)
-                .frame(maxWidth: .infinity)
+                .buttonStyle(PalmActionButtonStyle(variant: .secondary, height: 30, expand: true))
 
                 Button("允许连接") {
                     model.approvePair(requestId: req.request_id)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.regular)
-                .frame(maxWidth: .infinity)
+                .buttonStyle(PalmActionButtonStyle(variant: .prominent, tint: .accentColor, height: 30, expand: true))
             }
         }
         .padding(12)
@@ -489,11 +603,202 @@ struct PopoverView: View {
             Button("断开") {
                 model.disconnectActive()
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+            .buttonStyle(PalmActionButtonStyle(variant: .secondary, height: 28, horizontalPadding: 12))
         }
         .padding(11)
         .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func fileTransferCard(_ snap: AdminSnapshot) -> some View {
+        let hasCompleted = snap.transfers.contains { $0.isIncoming || $0.status == "downloaded" }
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 7) {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.up.arrow.down.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.secondary)
+                    Text("文件互传")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(.primary)
+                }
+
+                Spacer()
+
+                if hasCompleted {
+                    Button("清理") {
+                        model.clearCompletedTransfers()
+                    }
+                    .buttonStyle(PalmActionButtonStyle(variant: .secondary, height: 28, horizontalPadding: 9))
+                    .help("清理已完成的传输记录")
+                }
+
+                Button {
+                    model.openDownloadDir()
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 13.5, weight: .medium))
+                }
+                .buttonStyle(PalmIconButtonStyle(size: 28, tint: .primary, filled: true))
+                .help("在访达中打开文件接收目录")
+
+                Button {
+                    onPickFilesToSend()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "paperplane.fill")
+                            .font(.system(size: 11, weight: .semibold))
+                        Text("发送")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                }
+                .buttonStyle(PalmActionButtonStyle(variant: .prominent, tint: .accentColor, height: 28, horizontalPadding: 10))
+                .help("选择文件发送到手机")
+            }
+
+            HStack(spacing: 7) {
+                Image(systemName: isDroppingFiles ? "tray.and.arrow.up.fill" : "square.and.arrow.up.on.square")
+                    .font(.system(size: 13.5))
+                    .foregroundStyle(isDroppingFiles ? Color.accentColor : Color.secondary)
+                Text(isDroppingFiles ? "松开立即发送给手机" : "拖文件到此 / 顶栏图标，或访达右键「共享」发送")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(isDroppingFiles ? Color.accentColor : Color.secondary)
+                    .lineLimit(1)
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 10)
+            .padding(.horizontal, 10)
+            .background(
+                (isDroppingFiles ? Color.accentColor.opacity(0.14) : Color.primary.opacity(0.03)),
+                in: RoundedRectangle(cornerRadius: 9, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(
+                        isDroppingFiles ? Color.accentColor : Color.primary.opacity(0.13),
+                        style: StrokeStyle(lineWidth: 1, dash: [4, 3])
+                    )
+            )
+            .onDrop(of: [UTType.fileURL], isTargeted: $isDroppingFiles) { providers in
+                handleFileDrop(providers)
+            }
+
+            if let toast = model.fileToast {
+                Text(toast)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(.blue)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            if !snap.transfers.isEmpty {
+                if snap.transfers.count > 4 {
+                    ScrollView(.vertical, showsIndicators: true) {
+                        VStack(spacing: 6) {
+                            ForEach(snap.transfers) { item in
+                                transferRow(item)
+                            }
+                        }
+                    }
+                    .frame(height: 168)
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(snap.transfers) { item in
+                            transferRow(item)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(12)
+        .background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+    }
+
+    private func transferRow(_ item: TransferRecordView) -> some View {
+        HStack(spacing: 8) {
+            ZStack {
+                Circle()
+                    .fill((item.isIncoming ? Color.green : (item.status == "downloaded" ? Color.green : Color.blue)).opacity(0.14))
+                    .frame(width: 24, height: 24)
+                Image(systemName: item.isIncoming ? "arrow.down" : "arrow.up")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundStyle(item.isIncoming ? .green : (item.status == "downloaded" ? .green : .blue))
+            }
+
+            VStack(alignment: .leading, spacing: 1.5) {
+                Text(item.name)
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(item.formattedSize) · \(item.isIncoming ? "来自 \(item.device_name)" : item.statusLabel)")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 4)
+
+            if item.isIncoming {
+                Button {
+                    model.revealTransferFile(path: item.path)
+                } label: {
+                    Image(systemName: "folder")
+                        .font(.system(size: 12, weight: .medium))
+                }
+                .buttonStyle(PalmIconButtonStyle(size: 24, tint: .secondary, filled: false))
+                .help("在访达中显示")
+
+                Button {
+                    model.openTransferFile(path: item.path)
+                } label: {
+                    Image(systemName: "arrow.up.forward.square")
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                .buttonStyle(PalmIconButtonStyle(size: 24, tint: .blue, filled: false))
+                .help("打开文件")
+            }
+
+            Button {
+                model.removeTransfer(id: item.id)
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.system(size: 10.5, weight: .semibold))
+            }
+            .buttonStyle(PalmIconButtonStyle(size: 24, tint: .secondary, filled: false))
+            .help(item.isIncoming ? "移除记录" : "取消/移除发送")
+        }
+        .padding(.vertical, 3)
+    }
+
+    private func handleFileDrop(_ providers: [NSItemProvider]) -> Bool {
+        let matching = providers.filter { $0.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) }
+        guard !matching.isEmpty else { return false }
+
+        let group = DispatchGroup()
+        let lock = NSLock()
+        var urls: [URL] = []
+
+        for provider in matching {
+            group.enter()
+            provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
+                defer { group.leave() }
+                if let data = item as? Data, let url = URL(dataRepresentation: data, relativeTo: nil) {
+                    lock.lock()
+                    urls.append(url)
+                    lock.unlock()
+                } else if let url = item as? URL {
+                    lock.lock()
+                    urls.append(url)
+                    lock.unlock()
+                }
+            }
+        }
+
+        group.notify(queue: .main) {
+            if !urls.isEmpty {
+                model.sendFiles(urls: urls)
+            }
+        }
+        return true
     }
 
     private func qrPairingCard(_ snap: AdminSnapshot) -> some View {
@@ -558,20 +863,24 @@ struct PopoverView: View {
                         Button {
                             model.copyPairUri()
                         } label: {
-                            Label(model.copiedToast ? "已复制" : "复制配对码", systemImage: model.copiedToast ? "checkmark" : "doc.on.doc")
-                                .frame(maxWidth: .infinity)
+                            HStack(spacing: 5) {
+                                Image(systemName: model.copiedToast ? "checkmark" : "doc.on.doc")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Text(model.copiedToast ? "已复制" : "复制配对码")
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(PalmActionButtonStyle(variant: .secondary, height: 28, expand: true))
 
                         Button {
                             model.rotateQr()
                         } label: {
-                            Label("刷新", systemImage: "arrow.clockwise")
-                                .frame(maxWidth: .infinity)
+                            HStack(spacing: 5) {
+                                Image(systemName: "arrow.clockwise")
+                                    .font(.system(size: 11.5, weight: .medium))
+                                Text("刷新")
+                            }
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .buttonStyle(PalmActionButtonStyle(variant: .secondary, height: 28, expand: true))
                     }
                 }
             }
@@ -640,9 +949,7 @@ struct PopoverView: View {
                     armedRevokeId = nil
                     model.revokeDevice(deviceId: dev.device_id)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .controlSize(.mini)
+                .buttonStyle(PalmActionButtonStyle(variant: .destructive, height: 26, horizontalPadding: 10))
             } else {
                 Button {
                     armedRevokeId = dev.device_id
@@ -652,10 +959,9 @@ struct PopoverView: View {
                     }
                 } label: {
                     Image(systemName: "trash")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 12, weight: .medium))
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(PalmIconButtonStyle(size: 26, tint: .secondary, filled: false))
                 .help("移除此设备配对")
             }
         }

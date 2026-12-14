@@ -963,6 +963,81 @@ impl InputBackend for MacBackend {
         Ok(())
     }
 
+    fn clipboard_set_image(&mut self, mime: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let canonical = crate::validate_image_payload(mime, bytes)?;
+        let uti_cstr: &[u8] = if canonical == "image/png" {
+            b"public.png\0"
+        } else {
+            b"public.jpeg\0"
+        };
+
+        objc2::rc::autoreleasepool(|_| unsafe {
+            let data: *mut AnyObject = msg_send![
+                class!(NSData),
+                dataWithBytes: bytes.as_ptr() as *const c_void,
+                length: bytes.len()
+            ];
+            if data.is_null() {
+                anyhow::bail!("NSData allocation failed");
+            }
+            let item_alloc: *mut AnyObject = msg_send![class!(NSPasteboardItem), alloc];
+            let item: *mut AnyObject = msg_send![item_alloc, init];
+            if item.is_null() {
+                anyhow::bail!("NSPasteboardItem init failed");
+            }
+
+            let uti: *mut AnyObject = msg_send![
+                class!(NSString),
+                stringWithUTF8String: uti_cstr.as_ptr() as *const std::os::raw::c_char
+            ];
+            let mut ok: bool = msg_send![item, setData: data, forType: uti];
+
+            // Provide TIFF representation via NSImage so every native Cocoa app (Notes, Preview,
+            // Keynote, Mail) accepts the pasted image alongside PNG/JPEG-aware apps.
+            let img_alloc: *mut AnyObject = msg_send![class!(NSImage), alloc];
+            let img: *mut AnyObject = msg_send![img_alloc, initWithData: data];
+            if !img.is_null() {
+                let tiff: *mut AnyObject = msg_send![img, TIFFRepresentation];
+                if !tiff.is_null() {
+                    let tiff_uti: *mut AnyObject = msg_send![
+                        class!(NSString),
+                        stringWithUTF8String: b"public.tiff\0".as_ptr() as *const std::os::raw::c_char
+                    ];
+                    let tiff_ok: bool = msg_send![item, setData: tiff, forType: tiff_uti];
+                    ok = ok || tiff_ok;
+                }
+                let _: () = msg_send![img, release];
+            }
+
+            let pb: *mut AnyObject = msg_send![class!(NSPasteboard), generalPasteboard];
+            if pb.is_null() {
+                let _: () = msg_send![item, release];
+                anyhow::bail!("NSPasteboard.generalPasteboard unavailable");
+            }
+            let _: isize = msg_send![pb, clearContents];
+            let arr: *mut AnyObject = msg_send![class!(NSArray), arrayWithObject: item];
+            let wrote: bool = msg_send![pb, writeObjects: arr];
+            let _: () = msg_send![item, release];
+            if !ok || !wrote {
+                anyhow::bail!("failed to write image to macOS pasteboard");
+            }
+            Ok(())
+        })
+    }
+
+    fn open_url(&self, url: &str) -> anyhow::Result<()> {
+        let safe = crate::validate_http_url(url)?;
+        let status = Command::new("open").arg(&safe).status()?;
+        if !status.success() {
+            anyhow::bail!("open url failed: {status}");
+        }
+        Ok(())
+    }
+
+    fn paste(&mut self) -> anyhow::Result<()> {
+        self.key_combo(&[Key::Cmd, Key::Char('v')])
+    }
+
     fn trusted(&self) -> bool {
         unsafe { AXIsProcessTrusted() != 0 }
     }

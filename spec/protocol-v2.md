@@ -55,24 +55,38 @@ All multi-byte integers are **little-endian**. `Q4` values represent `round(logi
 - `text`: `{ "type": "text", "text": "你好世界" }`
 - `backspace`: `{ "type": "backspace", "count": 1 }`
 - `media`: `{ "type": "media", "action": "play_pause" | "next" | "prev" | "vol_up" | "vol_down" | "mute" | "bright_up" | "bright_down" }`
-- `clipboard_set`: `{ "type": "clipboard_set", "text": "..." }`
+- `clipboard_set`: `{ "type": "clipboard_set", "text": "...", "paste": false }` (`paste` optional, default `false`; when `true`, writes clipboard and triggers host Paste shortcut)
+- `clipboard_set_image`: `{ "type": "clipboard_set_image", "mime": "image/png" | "image/jpeg", "data_b64": "...", "paste": false }` (writes decoded image bytes ≤ 2 MB to host clipboard and optionally pastes)
 - `clipboard_get`: `{ "type": "clipboard_get" }`
-- `update_prefs`: `{ "type": "update_prefs", "natural_scroll": true, "g3_up": "mission_control", ... }`
+- `open_url`: `{ "type": "open_url", "url": "https://..." }` (strictly validated `http://` or `https://` URL opened in host default browser)
+- `file_ack`: `{ "type": "file_ack", "id": "...", "status": "downloaded" | "dismissed" }` (reports client download completion or dismissal for a host-offered file)
+- `update_prefs`: `{ "type": "update_prefs", "natural_scroll": true, "g3_up": "mission_control", "g4_left": "space_left", ... }`
 - `ping`: `{ "type": "ping", "ts": 1700000000000, "rtt_ms": 5 }` (strict unsigned integer ms; optional `rtt_ms` carries client's last measured round-trip RTT)
 
 ### Server → Client
 
 - `welcome`: `{ "type": "welcome", "protocol": 2, "server_id": "...", "server_name": "...", "os": "macos", "version": "2.0.0", "trusted": true, "paused": false, "clipboard_enabled": true, "prefs": { ... } }`
 - `pair_pending`: `{ "type": "pair_pending", "request_id": "...", "code": "482917", "expires_in": 60 }`
-- `pair_ok`: `{ "type": "pair_ok", "cred": "...", "server_id": "...", "server_name": "...", "udp_port": 8787, "udp_token": "0123456789abcdef" }` (`udp_port`/`udp_token` optional; enables zero-HoL UDP pointer fast-path)
+- `pair_ok`: `{ "type": "pair_ok", "cred": "...", "server_id": "...", "server_name": "...", "udp_port": 8787, "udp_token": "0123456789abcdef", "file_token": "..." }` (`udp_port`/`udp_token` optional for zero-HoL UDP pointer fast-path; `file_token` optional 256-bit per-session bearer token for authenticated HTTP streaming file transfer)
 - `pair_err`: `{ "type": "pair_err", "code": "...", "message": "...", "retry_after_secs": null }`
 - `clipboard_data`: `{ "type": "clipboard_data", "text": "..." }`
 - `host_status`: `{ "type": "host_status", "trusted": true, "paused": false, "server_name": "...", "clipboard_enabled": true, "prefs": { ... } }`
 - `media_status`: `{ "type": "media_status", "is_playing": true, "volume": 44, "muted": false, "app_name": "MusicFreeDesktop", "title": "...", "artist": "..." }` (sent after authentication and whenever host audio playback/track/volume/mute changes; `title`/`artist`/`app_name`/`volume` optional)
+- `file_offer`: `{ "type": "file_offer", "id": "...", "name": "report.pdf", "size": 1048576, "mime": "application/pdf", "created_at": 1700000000 }` (pushed immediately when the host offers a file for the client to download via `/api/files/{id}`)
+- `file_removed`: `{ "type": "file_removed", "id": "..." }` (pushed when the host removes or cancels an offered file)
 - `pong`: `{ "type": "pong", "ts": 1700000000000 }`
+- `action_ack`: `{ "type": "action_ack", "action": "open_url" | "clipboard_paste" | "clipboard_image", "message": "..." }`
 - `error`: `{ "type": "error", "code": "...", "message": "..." }`
 
-## 4. Authenticated UDP Pointer Fast-Path (Optional, Zero-HoL)
+## 4. Authenticated Bidirectional File Transfer (HTTP Streaming)
+
+When `pair_ok` includes `file_token` (256-bit random per-session hex token, invalidated immediately on disconnect/revoke/takeover), the client can stream files of up to 2 GB directly over HTTP without blocking the WebSocket pointer channel. Every `/api/files*` request MUST carry `Authorization: Bearer <file_token>`:
+
+- `POST /api/files/upload` — Streams a raw file body from client to host download directory (`X-Palm-Filename` percent-encoded UTF-8 header, optional `X-Palm-Mime`). Server sanitizes filenames, prevents path traversal, resolves collisions (`name (1).ext`), writes via temp `.part` file, and atomically renames. Returns `{ "ok": true, "id": "...", "name": "...", "size": 12345 }`.
+- `GET /api/files` — Lists active outgoing host offers (`offers[]`) and recent incoming records (`received[]`).
+- `GET /api/files/{id}` — Streams an offered host file directly from disk (`Content-Type`, `Content-Length`, `Content-Disposition`, `X-Palm-Filename`). Only opaque IDs explicitly registered by the local host user (via mode-0600 Admin UDS or local CLI) are served.
+
+## 5. Authenticated UDP Pointer Fast-Path (Optional, Zero-HoL)
 
 When `pair_ok` includes `udp_port` and `udp_token` (64-bit random per-session hex token, invalidated immediately on disconnect/revoke/pause), the client may probe UDP reachability and route high-frequency pointer moves over UDP (automatically falling back to WebSocket TCP if UDP is blocked):
 
@@ -85,7 +99,7 @@ When `pair_ok` includes `udp_port` and `udp_token` (64-bit random per-session he
 
 Because each `UDP_MOVE` carries monotonic `seq` and **cumulative** Q4 coordinates, dropped Wi-Fi packets never stall subsequent packets (no TCP Head-of-Line blocking) and 100% of displacement is recovered on the very next packet 8ms later.
 
-## 5. Discovery & QR Deep Link
+## 6. Discovery & QR Deep Link
 
 - **mDNS service**: `_palm._tcp.local.`
   - TXT records: `id=<server_id>`, `name=<server_name>`, `os=<macos|windows|linux>`, `proto=2`, `ver=2.0.0`

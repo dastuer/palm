@@ -15,6 +15,7 @@ final class ServerModel: ObservableObject {
     @Published var lastError: String?
     @Published var launchAtLogin: Bool = false
     @Published var copiedToast: Bool = false
+    @Published var fileToast: String?
 
     let updater = UpdateManager()
 
@@ -310,6 +311,127 @@ final class ServerModel: ObservableObject {
 
     func revealAppInFinder() {
         NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    // MARK: - Bidirectional File Transfer
+
+    func sendFiles(urls: [URL]) {
+        let fm = FileManager.default
+        var filePaths: [String] = []
+        var skippedDirs = 0
+        for url in urls where url.isFileURL {
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: url.path, isDirectory: &isDir) {
+                if isDir.boolValue {
+                    skippedDirs += 1
+                } else {
+                    filePaths.append(url.path)
+                }
+            }
+        }
+        guard !filePaths.isEmpty else {
+            showFileToast(skippedDirs > 0 ? "暂不支持直接发送文件夹，请选择具体文件" : "未检测到可发送的文件")
+            return
+        }
+
+        let isConnected = snapshot?.active != nil
+        Task.detached { [client] in
+            var lastErr: Error?
+            var succeeded = false
+            // Retry briefly if Palm.app was just cold-launched from Finder Share / Open With.
+            for attempt in 0..<15 {
+                do {
+                    _ = try client.request(method: "POST", path: "/admin/files/send", jsonBody: ["paths": filePaths])
+                    succeeded = true
+                    break
+                } catch {
+                    lastErr = error
+                    if attempt < 14 {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                    }
+                }
+            }
+            if succeeded {
+                let count = filePaths.count
+                let suffix = isConnected ? "到手机" : "（手机连接后可立即下载）"
+                let skippedNote = skippedDirs > 0 ? "，已跳过 \(skippedDirs) 个文件夹" : ""
+                await MainActor.run {
+                    self.showFileToast("已推送 \(count) 个文件\(suffix)\(skippedNote)")
+                }
+            } else {
+                let errMsg = lastErr?.localizedDescription ?? "后台服务未就绪"
+                await MainActor.run {
+                    self.showFileToast("发送失败：\(errMsg)")
+                }
+            }
+        }
+    }
+
+    func removeTransfer(id: String) {
+        let encoded = id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? id
+        sendPost("/admin/files/\(encoded)/remove", body: nil)
+    }
+
+    func clearCompletedTransfers() {
+        sendPost("/admin/files/clear", body: nil)
+    }
+
+    func openTransferFile(path: String) {
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.open(url)
+        } else {
+            showFileToast("文件已移动或删除")
+        }
+    }
+
+    func revealTransferFile(path: String) {
+        let url = URL(fileURLWithPath: path)
+        if FileManager.default.fileExists(atPath: url.path) {
+            NSWorkspace.shared.activateFileViewerSelecting([url])
+        } else {
+            openDownloadDir()
+        }
+    }
+
+    func openDownloadDir() {
+        let raw = snapshot?.download_dir ?? ""
+        let url: URL
+        if !raw.isEmpty {
+            url = URL(fileURLWithPath: raw, isDirectory: true)
+        } else {
+            url = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first
+                ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Downloads", isDirectory: true)
+        }
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    func chooseDownloadDir(completion: @escaping (String) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = "选择手机文件接收目录"
+        panel.prompt = "选择此目录"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        if let cur = snapshot?.download_dir, !cur.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: cur, isDirectory: true)
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        if panel.runModal() == .OK, let url = panel.url {
+            completion(url.path)
+        }
+    }
+
+    private func showFileToast(_ msg: String) {
+        fileToast = msg
+        Task {
+            try? await Task.sleep(nanoseconds: 3_200_000_000)
+            if self.fileToast == msg {
+                self.fileToast = nil
+            }
+        }
     }
 
     func updateConfig(_ patch: [String: Any], onDone: ((Bool) -> Void)? = nil) {

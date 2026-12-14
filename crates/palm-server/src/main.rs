@@ -5,6 +5,7 @@
 #[cfg(unix)]
 mod admin;
 mod config;
+mod files;
 mod http;
 mod hub;
 mod network;
@@ -36,6 +37,8 @@ struct Args {
     no_mdns: bool,
     headless: bool,
     check_update: bool,
+    install_share: bool,
+    send_files: Vec<PathBuf>,
     channel: Option<String>,
     update_source: Option<String>,
     config: Option<PathBuf>,
@@ -48,18 +51,38 @@ fn parse_args() -> Args {
         no_mdns: false,
         headless: false,
         check_update: false,
+        install_share: false,
+        send_files: Vec::new(),
         channel: None,
         update_source: None,
         config: None,
         socket: None,
     };
     let mut it = std::env::args().skip(1);
+    let mut collecting_send = false;
     while let Some(a) = it.next() {
+        if collecting_send {
+            if a.starts_with('-') && a != "--" {
+                collecting_send = false;
+            } else if a == "--" {
+                continue;
+            } else {
+                args.send_files.push(PathBuf::from(a));
+                continue;
+            }
+        }
         match a.as_str() {
             "-p" | "--port" => args.port = it.next().and_then(|v| v.parse().ok()),
             "--no-mdns" => args.no_mdns = true,
             "--headless" => args.headless = true,
             "--check-update" => args.check_update = true,
+            "--install-share" => args.install_share = true,
+            "--send" => {
+                collecting_send = true;
+                if let Some(p) = it.next() {
+                    args.send_files.push(PathBuf::from(p));
+                }
+            }
             "--channel" => args.channel = it.next(),
             "--update-source" => args.update_source = it.next(),
             "--config" => args.config = it.next().map(PathBuf::from),
@@ -72,6 +95,8 @@ fn parse_args() -> Args {
                      -p, --port N           LAN HTTP/WS port (default: config or 8787)\n  \
                      --no-mdns              Disable _palm._tcp mDNS broadcast\n  \
                      --headless             Suppress terminal QR banner (for macOS MenuBar host)\n  \
+                     --send FILE [FILE...]  Push file(s) to connected phone via running Palm daemon\n  \
+                     --install-share        Register file manager right-click / share entry\n  \
                      --check-update         Check for updates once and exit\n  \
                      --channel stable|beta  Override update channel (stable or beta)\n  \
                      --update-source URL    Custom manifest JSON URL or GitHub mirror prefix\n  \
@@ -111,6 +136,31 @@ async fn main() -> anyhow::Result<()> {
     let socket_path = args.socket.unwrap_or_else(default_socket_path);
     #[cfg(not(unix))]
     let _ = &args.socket;
+
+    if args.install_share {
+        if let Err(e) = install_file_manager_share_entry() {
+            eprintln!("❌ 注册文件管理器共享入口失败: {e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+
+    if !args.send_files.is_empty() {
+        #[cfg(unix)]
+        {
+            if let Err(e) = send_files_via_admin_socket(&socket_path, &args.send_files).await {
+                eprintln!("❌ 发送文件失败: {e}");
+                std::process::exit(1);
+            }
+            return Ok(());
+        }
+        #[cfg(not(unix))]
+        {
+            eprintln!("提示：当前平台请在运行的 palm-server 终端中直接输入 `send <文件路径>` 发送文件。");
+            std::process::exit(1);
+        }
+    }
+
     let mut cfg = Config::load_or_create(&cfg_path)?;
     if let Some(ch) = args.channel.as_deref() {
         cfg.server.update_channel = UpdateChannel::parse(ch).as_str().to_string();
@@ -486,10 +536,145 @@ fn spawn_terminal_pair_helper(hub: Arc<Hub>) {
                             println!("未知渠道「{arg}」，可选: stable（稳定版）或 beta（预览版）");
                         }
                     }
+                    s if s.starts_with("send ") => {
+                        let raw_path = s.strip_prefix("send").unwrap_or("").trim();
+                        let cleaned = crate::files::parse_cli_file_path(raw_path);
+                        if cleaned.is_empty() {
+                            println!("用法: send <文件路径>（可直接把文件拖入终端窗口）");
+                        } else {
+                            match hub.offer_file_to_client(std::path::Path::new(&cleaned)) {
+                                Ok(offer) => {
+                                    println!(
+                                        "📤 已推送文件到手机: {} ({})",
+                                        offer.name,
+                                        crate::files::format_bytes_human(offer.size)
+                                    );
+                                    if !hub.has_active.load(Ordering::Relaxed) {
+                                        println!("   提示：手机连接后可在「文件互传」面板中直接下载此文件。");
+                                    }
+                                }
+                                Err(e) => println!("❌ 发送文件失败: {e}"),
+                            }
+                        }
+                    }
                     _ => {
-                        println!("可用指令: y 同意配对 | n 拒绝配对 | qr 刷新二维码 | update 检查更新 | channel stable/beta");
+                        println!("可用指令: y 同意配对 | n 拒绝配对 | send <文件路径> 发文件给手机 | qr 刷新二维码 | update 检查更新 | channel stable/beta");
                     }
                 }
             }
         });
+}
+
+#[cfg(unix)]
+async fn send_files_via_admin_socket(
+    socket_path: &std::path::Path,
+    files: &[PathBuf],
+) -> anyhow::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut abs_paths = Vec::with_capacity(files.len());
+    for p in files {
+        let abs = std::fs::canonicalize(p)
+            .map_err(|e| anyhow::anyhow!("无法访问文件 {}: {e}", p.display()))?;
+        abs_paths.push(abs.display().to_string());
+    }
+
+    let body = serde_json::to_vec(&serde_json::json!({ "paths": abs_paths }))?;
+    let req = format!(
+        "POST /admin/files/send HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+
+    let mut stream = tokio::net::UnixStream::connect(socket_path)
+        .await
+        .map_err(|_| anyhow::anyhow!("未检测到运行中的 Palm 服务（请先启动 Palm）"))?;
+    stream.write_all(req.as_bytes()).await?;
+    stream.write_all(&body).await?;
+    stream.flush().await?;
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await?;
+    let text = String::from_utf8_lossy(&raw);
+    let status_line = text.lines().next().unwrap_or("");
+    let body_part = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
+    if !status_line.contains(" 200 ") {
+        let msg = serde_json::from_str::<serde_json::Value>(body_part)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_owned))
+            .unwrap_or_else(|| status_line.to_string());
+        anyhow::bail!("{msg}");
+    }
+    println!("📤 已推送 {} 个文件到手机", abs_paths.len());
+    Ok(())
+}
+
+fn install_file_manager_share_entry() -> anyhow::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::process::Command;
+        let app_path = "/Applications/Palm.app";
+        let ext_path = "/Applications/Palm.app/Contents/PlugIns/PalmShare.appex";
+        if std::path::Path::new(ext_path).exists() {
+            let _ = Command::new(
+                "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            )
+            .args(["-f", app_path])
+            .status();
+            let _ = Command::new("pluginkit").args(["-a", ext_path]).status();
+            let _ = Command::new("pluginkit")
+                .args(["-e", "use", "-i", "io.palm.macos.share"])
+                .status();
+            let _ = Command::new("/System/Library/CoreServices/pbs")
+                .arg("-update")
+                .status();
+            println!("✅ 已在访达注册共享入口：「共享 → 发送到手机 (Palm)」与「服务 → 通过 Palm 发送到手机」");
+        } else {
+            anyhow::bail!("未在 /Applications/Palm.app 找到 PalmShare.appex，请先构建并安装 Palm.app");
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let exe = std::env::current_exe()?;
+        let data_home = std::env::var_os("XDG_DATA_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share"))
+            })
+            .ok_or_else(|| anyhow::anyhow!("无法定位 ~/.local/share"))?;
+        let apps_dir = data_home.join("applications");
+        std::fs::create_dir_all(&apps_dir)?;
+        let desktop_file = apps_dir.join("palm-send.desktop");
+        let content = format!(
+            "[Desktop Entry]\n\
+             Type=Application\n\
+             Name=发送到手机 (Palm)\n\
+             Comment=通过 Palm 局域网发送文件到手机\n\
+             Exec=\"{}\" --send %F\n\
+             Icon=document-send\n\
+             Terminal=false\n\
+             NoDisplay=true\n\
+             MimeType=application/octet-stream;image/*;video/*;audio/*;text/*;application/pdf;application/zip;\n",
+            exe.display()
+        );
+        std::fs::write(&desktop_file, content)?;
+        let _ = std::process::Command::new("update-desktop-database")
+            .arg(&apps_dir)
+            .status();
+        println!("✅ 已在文件管理器注册入口: {}", desktop_file.display());
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        println!("提示：Windows 资源管理器可将文件拖入运行中的 palm-server 终端，输入 `send <文件路径>` 发送到手机。");
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    {
+        Ok(())
+    }
 }

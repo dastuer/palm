@@ -256,6 +256,10 @@ pub struct HostPrefs {
     pub g3_down: String,
     pub g3_left: String,
     pub g3_right: String,
+    pub g4_up: String,
+    pub g4_down: String,
+    pub g4_left: String,
+    pub g4_right: String,
 }
 
 impl Default for HostPrefs {
@@ -266,6 +270,10 @@ impl Default for HostPrefs {
             g3_down: "app_expose".into(),
             g3_left: "space_left".into(),
             g3_right: "space_right".into(),
+            g4_up: "mission_control".into(),
+            g4_down: "app_expose".into(),
+            g4_left: "space_left".into(),
+            g4_right: "space_right".into(),
         }
     }
 }
@@ -349,8 +357,23 @@ pub enum ClientMessage {
     },
     ClipboardSet {
         text: String,
+        #[serde(default)]
+        paste: bool,
+    },
+    ClipboardSetImage {
+        mime: String,
+        data_b64: String,
+        #[serde(default)]
+        paste: bool,
     },
     ClipboardGet {},
+    OpenUrl {
+        url: String,
+    },
+    FileAck {
+        id: String,
+        status: String,
+    },
     UpdatePrefs {
         #[serde(default)]
         natural_scroll: Option<bool>,
@@ -362,6 +385,14 @@ pub enum ClientMessage {
         g3_left: Option<String>,
         #[serde(default)]
         g3_right: Option<String>,
+        #[serde(default)]
+        g4_up: Option<String>,
+        #[serde(default)]
+        g4_down: Option<String>,
+        #[serde(default)]
+        g4_left: Option<String>,
+        #[serde(default)]
+        g4_right: Option<String>,
     },
     Ping {
         ts: u64,
@@ -416,6 +447,8 @@ pub enum ServerMessage {
         udp_port: Option<u16>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         udp_token: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_token: Option<String>,
     },
     PairErr {
         code: String,
@@ -446,8 +479,22 @@ pub enum ServerMessage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         artist: Option<String>,
     },
+    FileOffer {
+        id: String,
+        name: String,
+        size: u64,
+        mime: String,
+        created_at: u64,
+    },
+    FileRemoved {
+        id: String,
+    },
     Pong {
         ts: u64,
+    },
+    ActionAck {
+        action: String,
+        message: String,
     },
     Error {
         code: String,
@@ -701,6 +748,70 @@ mod tests {
             r#"{"type":"media_status","is_playing":true,"volume":44,"muted":false,"app_name":"MusicFreeDesktop","title":"晴天","artist":"周杰伦"}"#
         );
         assert_eq!(serde_json::from_str::<ServerMessage>(&ms_json).unwrap(), ms);
+
+        // Backwards compatibility: old clipboard_set without `paste` defaults to paste=false.
+        let legacy_clip: ClientMessage =
+            serde_json::from_str(r#"{"type":"clipboard_set","text":"hi"}"#).unwrap();
+        assert_eq!(
+            legacy_clip,
+            ClientMessage::ClipboardSet {
+                text: "hi".into(),
+                paste: false
+            }
+        );
+
+        let open_url = ClientMessage::OpenUrl {
+            url: "https://example.com".into(),
+        };
+        let u_json = serde_json::to_string(&open_url).unwrap();
+        assert_eq!(serde_json::from_str::<ClientMessage>(&u_json).unwrap(), open_url);
+
+        // Backwards compatibility: old HostPrefs without g4_* fills defaults.
+        let legacy_prefs: HostPrefs = serde_json::from_str(
+            r#"{"natural_scroll":false,"g3_up":"none","g3_down":"none","g3_left":"none","g3_right":"none"}"#,
+        )
+        .unwrap();
+        assert!(!legacy_prefs.natural_scroll);
+        assert_eq!(legacy_prefs.g4_up, "mission_control");
+        assert_eq!(legacy_prefs.g4_right, "space_right");
+
+        // File transfer signaling + PairOk backwards compatibility.
+        let legacy_pair_ok: ServerMessage = serde_json::from_str(
+            r#"{"type":"pair_ok","cred":"c","server_id":"s","server_name":"Mac"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_pair_ok,
+            ServerMessage::PairOk {
+                cred: "c".into(),
+                server_id: "s".into(),
+                server_name: "Mac".into(),
+                udp_port: None,
+                udp_token: None,
+                file_token: None,
+            }
+        );
+
+        let offer = ServerMessage::FileOffer {
+            id: "f123".into(),
+            name: "测试文档.pdf".into(),
+            size: 123456,
+            mime: "application/pdf".into(),
+            created_at: 1_700_000_000,
+        };
+        let offer_json = serde_json::to_string(&offer).unwrap();
+        assert_eq!(serde_json::from_str::<ServerMessage>(&offer_json).unwrap(), offer);
+
+        let removed = ServerMessage::FileRemoved { id: "f123".into() };
+        let rem_json = serde_json::to_string(&removed).unwrap();
+        assert_eq!(serde_json::from_str::<ServerMessage>(&rem_json).unwrap(), removed);
+
+        let ack = ClientMessage::FileAck {
+            id: "f123".into(),
+            status: "downloaded".into(),
+        };
+        let ack_json = serde_json::to_string(&ack).unwrap();
+        assert_eq!(serde_json::from_str::<ClientMessage>(&ack_json).unwrap(), ack);
     }
 
     #[test]

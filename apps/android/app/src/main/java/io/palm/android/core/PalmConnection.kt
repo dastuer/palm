@@ -43,6 +43,10 @@ data class HostPrefsState(
     val g3Down: String = "app_expose",
     val g3Left: String = "space_left",
     val g3Right: String = "space_right",
+    val g4Up: String = "mission_control",
+    val g4Down: String = "app_expose",
+    val g4Left: String = "space_left",
+    val g4Right: String = "space_right",
 )
 
 sealed interface ConnPhase {
@@ -93,10 +97,20 @@ data class MediaPlaybackState(
     val artist: String? = null,
 )
 
+data class IncomingFileOffer(
+    val id: String,
+    val name: String,
+    val size: Long,
+    val mime: String,
+    val createdAtSec: Long,
+    val status: String = "pending",
+)
+
 data class ConnectionUiState(
     val phase: ConnPhase = ConnPhase.Idle,
     val targetAddress: String? = null,
     val targetServerId: String? = null,
+    val fileToken: String? = null,
     val hostOs: String = "macos",
     val hostTrusted: Boolean = true,
     val hostPaused: Boolean = false,
@@ -104,6 +118,7 @@ data class ConnectionUiState(
     val hostPrefs: HostPrefsState = HostPrefsState(),
     val modifiers: ModifierBarState = ModifierBarState(),
     val media: MediaPlaybackState = MediaPlaybackState(),
+    val appSwitcherActive: Boolean = false,
 )
 
 /**
@@ -346,6 +361,17 @@ class PalmConnection(
     private val _clipboardReceived = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val clipboardReceived: SharedFlow<String> = _clipboardReceived.asSharedFlow()
 
+    private val _actionAcks = MutableSharedFlow<String>(extraBufferCapacity = 8)
+    val actionAcks: SharedFlow<String> = _actionAcks.asSharedFlow()
+
+    private val _fileOfferArrived = MutableSharedFlow<IncomingFileOffer>(extraBufferCapacity = 16)
+    val fileOfferArrived: SharedFlow<IncomingFileOffer> = _fileOfferArrived.asSharedFlow()
+
+    private val _fileOfferRemoved = MutableSharedFlow<String>(extraBufferCapacity = 16)
+    val fileOfferRemoved: SharedFlow<String> = _fileOfferRemoved.asSharedFlow()
+
+    private var switcherModifier: String = "cmd"
+
     private val generation = AtomicLong(0)
     @Volatile private var ws: WebSocket? = null
     @Volatile private var udpFastPath: UdpFastPath? = null
@@ -382,6 +408,9 @@ class PalmConnection(
 
     fun onBackground() {
         inForeground = false
+        if (_state.value.appSwitcherActive) {
+            cancelAppSwitcher()
+        }
         releaseWifiLock()
     }
 
@@ -460,6 +489,7 @@ class PalmConnection(
             phase = ConnPhase.Idle,
             modifiers = ModifierBarState(),
             media = MediaPlaybackState(),
+            appSwitcherActive = false,
         )
     }
 
@@ -514,21 +544,84 @@ class PalmConnection(
         clearStickyModifiers()
     }
 
+    fun sendKey(key: String, down: Boolean) {
+        sendJson(ProtocolV2.key(key, down))
+    }
+
     fun sendMedia(action: String) {
         sendJson(ProtocolV2.media(action))
     }
 
-    fun pushClipboard(text: String) {
+    fun pushClipboard(text: String, paste: Boolean = false) {
         if (text.isEmpty()) {
             _toasts.tryEmit("手机剪贴板为空")
             return
         }
-        sendJson(ProtocolV2.clipboardSet(text))
-        _toasts.tryEmit("已发送到电脑剪贴板")
+        sendJson(ProtocolV2.clipboardSet(text, paste = paste))
+        if (!paste) {
+            _toasts.tryEmit("已发送到电脑剪贴板")
+        }
+    }
+
+    fun pushImageClipboard(mime: String, dataB64: String, paste: Boolean = false) {
+        if (dataB64.isEmpty()) return
+        sendJson(ProtocolV2.clipboardSetImage(mime, dataB64, paste = paste))
+    }
+
+    fun openUrl(url: String) {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return
+        sendJson(ProtocolV2.openUrl(trimmed))
     }
 
     fun pullClipboard() {
         sendJson(ProtocolV2.clipboardGet())
+    }
+
+    fun sendFileAck(id: String, status: String) {
+        if (id.isBlank()) return
+        sendJson(ProtocolV2.fileAck(id, status))
+    }
+
+    // ---- Interactive OS App Switcher (Cmd+Tab on macOS, Alt+Tab on Windows/Linux) ----
+
+    fun startAppSwitcher() {
+        val st = _state.value
+        if (st.phase !is ConnPhase.Connected || st.hostPaused) return
+        if (st.appSwitcherActive) {
+            stepAppSwitcher(forward = true)
+            return
+        }
+        if (st.modifiers.anyActive) {
+            applyModifiers(ModifierBarState())
+        }
+        val mod = if (st.hostOs.equals("macos", ignoreCase = true)) "cmd" else "alt"
+        switcherModifier = mod
+        _state.value = _state.value.copy(appSwitcherActive = true)
+        sendJson(ProtocolV2.key(mod, down = true))
+        sendJson(ProtocolV2.keyTap("tab"))
+    }
+
+    fun stepAppSwitcher(forward: Boolean) {
+        if (!_state.value.appSwitcherActive) return
+        if (forward) {
+            sendJson(ProtocolV2.keyTap("tab"))
+        } else {
+            sendJson(ProtocolV2.keyCombo(listOf("shift", "tab")))
+        }
+    }
+
+    fun confirmAppSwitcher() {
+        if (!_state.value.appSwitcherActive) return
+        sendJson(ProtocolV2.key(switcherModifier, down = false))
+        _state.value = _state.value.copy(appSwitcherActive = false)
+    }
+
+    fun cancelAppSwitcher() {
+        if (!_state.value.appSwitcherActive) return
+        sendJson(ProtocolV2.keyTap("esc"))
+        sendJson(ProtocolV2.key(switcherModifier, down = false))
+        _state.value = _state.value.copy(appSwitcherActive = false)
     }
 
     fun updateHostPrefs(
@@ -537,8 +630,24 @@ class PalmConnection(
         g3Down: String? = null,
         g3Left: String? = null,
         g3Right: String? = null,
+        g4Up: String? = null,
+        g4Down: String? = null,
+        g4Left: String? = null,
+        g4Right: String? = null,
     ) {
-        sendJson(ProtocolV2.updatePrefs(naturalScroll, g3Up, g3Down, g3Left, g3Right))
+        sendJson(
+            ProtocolV2.updatePrefs(
+                naturalScroll = naturalScroll,
+                g3Up = g3Up,
+                g3Down = g3Down,
+                g3Left = g3Left,
+                g3Right = g3Right,
+                g4Up = g4Up,
+                g4Down = g4Down,
+                g4Left = g4Left,
+                g4Right = g4Right,
+            ),
+        )
     }
 
     // ---- Synchronized Modifier State (applies to mouse clicks AND keyboard!) ----
@@ -608,6 +717,9 @@ class PalmConnection(
         ws?.close(1000, "client disconnect")
         ws = null
         releaseWifiLock()
+        if (_state.value.fileToken != null) {
+            _state.value = _state.value.copy(fileToken = null)
+        }
     }
 
     private fun openSocket() {
@@ -622,6 +734,7 @@ class PalmConnection(
             phase = ConnPhase.Connecting(currentLabel.ifBlank { addr }),
             targetAddress = addr,
             targetServerId = currentServerId,
+            fileToken = null,
         )
 
         val request = runCatching { Request.Builder().url("ws://$addr/ws").build() }.getOrNull()
@@ -664,7 +777,11 @@ class PalmConnection(
                     is java.net.UnknownHostException -> "找不到电脑地址"
                     else -> t.message?.take(60) ?: "网络连接中断"
                 }
-                _state.value = _state.value.copy(phase = ConnPhase.Offline(msg))
+                _state.value = _state.value.copy(
+                    phase = ConnPhase.Offline(msg),
+                    fileToken = null,
+                    appSwitcherActive = false,
+                )
                 scheduleReconnect(gen)
             }
 
@@ -675,15 +792,21 @@ class PalmConnection(
                 releaseWifiLock()
                 val phase = _state.value.phase
                 if (phase !is ConnPhase.Idle && phase !is ConnPhase.Busy) {
-                    _state.value = _state.value.copy(phase = ConnPhase.Offline("连接已断开"))
+                    _state.value = _state.value.copy(
+                        phase = ConnPhase.Offline("连接已断开"),
+                        fileToken = null,
+                        appSwitcherActive = false,
+                    )
                     scheduleReconnect(gen)
+                } else {
+                    _state.value = _state.value.copy(fileToken = null, appSwitcherActive = false)
                 }
             }
         })
     }
 
     private fun scheduleReconnect(gen: Long) {
-        if (!wantsConnection) return
+        if (!wantsConnection || !inForeground) return
         // Only auto-reconnect when we already have a credential; don't spam pair requests!
         if (currentCred == null) return
         reconnectJob?.cancel()
@@ -781,8 +904,10 @@ class PalmConnection(
                         ),
                     )
                 }
+                val fileToken = json.optString("file_token", "").trim().ifEmpty { null }
                 _state.value = _state.value.copy(
                     phase = ConnPhase.Connected(serverId, serverName, rttMs = 0),
+                    fileToken = fileToken,
                     modifiers = ModifierBarState(),
                 )
                 closeUdpFastPath()
@@ -884,6 +1009,40 @@ class PalmConnection(
                 _clipboardReceived.tryEmit(text)
             }
 
+            "action_ack" -> {
+                val message = json.optString("message").trim()
+                if (message.isNotEmpty()) {
+                    _actionAcks.tryEmit(message)
+                }
+            }
+
+            "file_offer" -> {
+                val id = json.optString("id").trim()
+                val name = json.optString("name").trim()
+                val size = json.optLong("size", 0L).coerceAtLeast(0L)
+                val mime = json.optString("mime", "application/octet-stream").trim()
+                    .ifEmpty { "application/octet-stream" }
+                val createdAt = json.optLong("created_at", 0L)
+                if (id.isNotEmpty() && name.isNotEmpty()) {
+                    _fileOfferArrived.tryEmit(
+                        IncomingFileOffer(
+                            id = id,
+                            name = name,
+                            size = size,
+                            mime = mime,
+                            createdAtSec = createdAt,
+                        ),
+                    )
+                }
+            }
+
+            "file_removed" -> {
+                val id = json.optString("id").trim()
+                if (id.isNotEmpty()) {
+                    _fileOfferRemoved.tryEmit(id)
+                }
+            }
+
             "pong" -> {
                 val sent = json.optLong("ts", lastPingSentMs)
                 val rtt = (System.currentTimeMillis() - sent).coerceIn(1, 9999).toInt()
@@ -902,17 +1061,34 @@ class PalmConnection(
                         currentCred = null
                         wantsConnection = false
                         _toasts.tryEmit(message)
-                        _state.value = _state.value.copy(phase = ConnPhase.Idle)
+                        _state.value = _state.value.copy(phase = ConnPhase.Idle, fileToken = null)
                     }
                     "disconnected" -> {
                         wantsConnection = false
                         _toasts.tryEmit(message)
-                        _state.value = _state.value.copy(phase = ConnPhase.Idle)
+                        _state.value = _state.value.copy(
+                            phase = ConnPhase.Idle,
+                            fileToken = null,
+                            appSwitcherActive = false,
+                        )
+                    }
+                    "replaced" -> {
+                        // Another session for this same device took over: stop reconnecting cleanly (no ping-pong loop).
+                        wantsConnection = false
+                        pingJob?.cancel()
+                        reconnectJob?.cancel()
+                        closeUdpFastPath()
+                        releaseWifiLock()
+                        _state.value = _state.value.copy(
+                            phase = ConnPhase.Offline(message),
+                            fileToken = null,
+                            appSwitcherActive = false,
+                        )
                     }
                     "busy" -> {
                         wantsConnection = false
                         _toasts.tryEmit(message)
-                        _state.value = _state.value.copy(phase = ConnPhase.Busy(message))
+                        _state.value = _state.value.copy(phase = ConnPhase.Busy(message), fileToken = null)
                     }
                     "no_accessibility" -> {
                         _state.value = _state.value.copy(hostTrusted = false)
@@ -932,10 +1108,24 @@ class PalmConnection(
             g3Down = obj.optString("g3_down", "app_expose"),
             g3Left = obj.optString("g3_left", "space_left"),
             g3Right = obj.optString("g3_right", "space_right"),
+            g4Up = obj.optString("g4_up", "mission_control"),
+            g4Down = obj.optString("g4_down", "app_expose"),
+            g4Left = obj.optString("g4_left", "space_left"),
+            g4Right = obj.optString("g4_right", "space_right"),
         )
     }
 
     fun destroy() {
         stopInternal(clearIntent = true)
+    }
+
+    companion object {
+        @Volatile
+        private var instance: PalmConnection? = null
+
+        fun shared(context: Context, store: PrefsStore): PalmConnection =
+            instance ?: synchronized(this) {
+                instance ?: PalmConnection(context.applicationContext, store).also { instance = it }
+            }
     }
 }

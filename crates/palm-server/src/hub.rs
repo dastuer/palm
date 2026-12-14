@@ -30,11 +30,19 @@ pub struct ActiveClaim {
     pub rtt_ms: Arc<AtomicU32>,
     pub udp_token: u64,
     pub udp_rx: mpsc::UnboundedReceiver<UdpEvent>,
+    pub file_token: String,
 }
 
-use crate::config::{unix_now_secs, Config};
+pub struct FileAuthSession {
+    pub conn_id: u64,
+    pub token: String,
+    pub device_name: String,
+}
+
+use crate::config::{random_hex, unix_now_secs, Config};
+use crate::files::{resolve_download_dir, FileOfferView, FileStore, TransferRecordView};
 use crate::network::{enumerate_lan_ips, pair_uri, primary_lan_ip, LanInterface, MdnsHandle};
-use crate::security::{PendingPairView, Security};
+use crate::security::{ct_eq, PendingPairView, Security};
 
 pub struct ActiveSession {
     pub conn_id: u64,
@@ -82,6 +90,7 @@ pub struct AdminSnapshot {
     pub trusted: bool,
     pub paused: bool,
     pub clipboard_enabled: bool,
+    pub download_dir: String,
     pub update_channel: String,
     pub auto_check_updates: bool,
     pub update_source: String,
@@ -91,6 +100,7 @@ pub struct AdminSnapshot {
     pub active: Option<ActiveSessionView>,
     pub pending_pairs: Vec<PendingPairView>,
     pub devices: Vec<PairedDeviceView>,
+    pub transfers: Vec<TransferRecordView>,
 }
 
 pub struct Hub {
@@ -106,6 +116,10 @@ pub struct Hub {
     pub active: tokio::sync::Mutex<Option<ActiveSession>>,
     /// Active authenticated UDP pointer channel (zero HoL blocking on Wi-Fi).
     pub udp: Mutex<Option<UdpSession>>,
+    /// Active authenticated HTTP file transfer session token (cleared on disconnect/revoke).
+    pub file_auth: RwLock<Option<FileAuthSession>>,
+    /// Bidirectional LAN file transfer registry (recent incoming + offered outgoing files).
+    pub files: FileStore,
     /// Bound UDP port (0 if UDP unavailable / disabled in tests).
     pub udp_port: AtomicU16,
     pub has_active: AtomicBool,
@@ -119,6 +133,8 @@ pub struct Hub {
     pub host_status_tx: broadcast::Sender<ServerMessage>,
     /// Pushes live `MediaState` frames to the active WS client when playback/volume/mute changes.
     pub media_tx: broadcast::Sender<MediaState>,
+    /// Pushes live `FileOffer` / `FileRemoved` frames to the active WS client.
+    pub file_tx: broadcast::Sender<ServerMessage>,
     /// Signals graceful process shutdown from admin IPC.
     pub shutdown_tx: broadcast::Sender<()>,
 }
@@ -135,6 +151,7 @@ impl Hub {
         let (admin_tx, _) = broadcast::channel(64);
         let (host_status_tx, _) = broadcast::channel(32);
         let (media_tx, _) = broadcast::channel(32);
+        let (file_tx, _) = broadcast::channel(32);
         let (shutdown_tx, _) = broadcast::channel(4);
         let security = Security::new(cfg_path.clone());
         security.rotate_token();
@@ -150,6 +167,8 @@ impl Hub {
             mdns: Mutex::new(mdns),
             active: tokio::sync::Mutex::new(None),
             udp: Mutex::new(None),
+            file_auth: RwLock::new(None),
+            files: FileStore::new(),
             udp_port: AtomicU16::new(0),
             has_active: AtomicBool::new(false),
             trusted: AtomicBool::new(trusted),
@@ -159,6 +178,7 @@ impl Hub {
             admin_tx,
             host_status_tx,
             media_tx,
+            file_tx,
             shutdown_tx,
         })
     }
@@ -235,11 +255,12 @@ impl Hub {
         if udp_token == 0 {
             udp_token = 1;
         }
+        let file_token = random_hex(32);
         let rtt_ms = Arc::new(AtomicU32::new(0));
         *guard = Some(ActiveSession {
             conn_id,
             device_id,
-            device_name,
+            device_name: device_name.clone(),
             platform,
             connected_at: unix_now_secs(),
             rtt_ms: Arc::clone(&rtt_ms),
@@ -257,6 +278,14 @@ impl Hub {
                 tx: udp_tx,
             });
         }
+        {
+            let mut fa = self.file_auth.write().unwrap();
+            *fa = Some(FileAuthSession {
+                conn_id,
+                token: file_token.clone(),
+                device_name,
+            });
+        }
         drop(guard);
         self.has_active.store(true, Ordering::Relaxed);
         self.notify_admin();
@@ -265,6 +294,7 @@ impl Hub {
             rtt_ms,
             udp_token,
             udp_rx,
+            file_token,
         })
     }
 
@@ -284,6 +314,12 @@ impl Hub {
                 let mut u = self.udp.lock().unwrap();
                 if u.as_ref().map(|s| s.conn_id) == Some(conn_id) {
                     *u = None;
+                }
+            }
+            {
+                let mut fa = self.file_auth.write().unwrap();
+                if fa.as_ref().map(|s| s.conn_id) == Some(conn_id) {
+                    *fa = None;
                 }
             }
             let _ = self.backend.lock().await.release_all();
@@ -317,10 +353,66 @@ impl Hub {
         };
         if kicked {
             *self.udp.lock().unwrap() = None;
+            *self.file_auth.write().unwrap() = None;
             let _ = self.backend.lock().await.release_all();
             self.notify_admin();
         }
         kicked
+    }
+
+    /// Constant-time check for the per-session HTTP file transfer bearer token.
+    pub fn verify_file_token(&self, token: &str) -> Option<String> {
+        let guard = self.file_auth.read().unwrap();
+        let sess = guard.as_ref()?;
+        if ct_eq(sess.token.as_bytes(), token.as_bytes()) {
+            Some(sess.device_name.clone())
+        } else {
+            None
+        }
+    }
+
+    /// Register a local host file to send to the connected client and push a live `FileOffer` over WS.
+    pub fn offer_file_to_client(&self, path: &std::path::Path) -> anyhow::Result<FileOfferView> {
+        let target_device = self
+            .file_auth
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|s| s.device_name.clone());
+        let offer = self.files.register_outgoing(path, target_device.as_deref())?;
+        let _ = self.file_tx.send(ServerMessage::FileOffer {
+            id: offer.id.clone(),
+            name: offer.name.clone(),
+            size: offer.size,
+            mime: offer.mime.clone(),
+            created_at: offer.created_at,
+        });
+        self.notify_admin();
+        Ok(offer)
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn remove_transfer(&self, id: &str) -> bool {
+        if let Some(was_offer) = self.files.remove_entry(id) {
+            if was_offer {
+                let _ = self
+                    .file_tx
+                    .send(ServerMessage::FileRemoved { id: id.to_string() });
+            }
+            self.notify_admin();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn clear_completed_transfers(&self) {
+        let removed_offers = self.files.clear_completed();
+        for id in removed_offers {
+            let _ = self.file_tx.send(ServerMessage::FileRemoved { id });
+        }
+        self.notify_admin();
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
@@ -358,6 +450,10 @@ impl Hub {
             })
             .collect();
 
+        let download_dir = resolve_download_dir(&cfg.server.download_dir)
+            .display()
+            .to_string();
+
         AdminSnapshot {
             version: self.version,
             protocol: palm_protocol::PROTOCOL_VERSION,
@@ -368,6 +464,7 @@ impl Hub {
             trusted: self.trusted.load(Ordering::Relaxed),
             paused: self.paused.load(Ordering::Relaxed),
             clipboard_enabled: cfg.server.clipboard_enabled,
+            download_dir,
             update_channel: cfg.server.update_channel,
             auto_check_updates: cfg.server.auto_check_updates,
             update_source: cfg.server.update_source,
@@ -377,6 +474,7 @@ impl Hub {
             active,
             pending_pairs: self.security.list_pending(),
             devices,
+            transfers: self.files.snapshot_admin(),
         }
     }
 }

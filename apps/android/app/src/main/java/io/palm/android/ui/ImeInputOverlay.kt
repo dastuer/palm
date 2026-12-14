@@ -76,12 +76,14 @@ import kotlinx.coroutines.launch
 @Composable
 fun ImeInputOverlay(
     liveMode: Boolean,
+    clipboardEnabled: Boolean,
     modifiers: ModifierBarState,
     onToggleLiveMode: (Boolean) -> Unit,
     onTapModifier: (String, Boolean) -> Unit,
     onKeyTap: (String) -> Unit,
     onSendText: (String) -> Unit,
     onBackspace: () -> Unit,
+    onPastePhoneClipboard: () -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -118,6 +120,9 @@ fun ImeInputOverlay(
         ) {
             AccessoryKey("Esc") { onKeyTap("esc") }
             AccessoryKey("Tab") { onKeyTap("tab") }
+            if (clipboardEnabled) {
+                AccessoryKey("粘贴") { onPastePhoneClipboard() }
+            }
 
             ModChip("⌘", modifiers.cmd, onAction = { lock -> onTapModifier("cmd", lock) })
             ModChip("⌥", modifiers.alt, onAction = { lock -> onTapModifier("alt", lock) })

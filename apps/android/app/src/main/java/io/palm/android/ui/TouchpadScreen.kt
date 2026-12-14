@@ -22,16 +22,20 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentPasteGo
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PauseCircleOutline
+import androidx.compose.material.icons.rounded.SwapVert
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -47,10 +51,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import io.palm.android.core.ActiveTransferProgress
 import io.palm.android.core.AppPrefs
 import io.palm.android.core.ConnPhase
 import io.palm.android.core.ConnectionUiState
+import io.palm.android.core.FileTransferManager
 import io.palm.android.core.GestureEngine
+import io.palm.android.core.HostFileOfferItem
+import io.palm.android.core.ProtocolV2
+import io.palm.android.core.TransferDirection
 import io.palm.android.ui.theme.LocalPalmPalette
 
 /**
@@ -66,10 +75,18 @@ fun TouchpadScreen(
     prefs: AppPrefs,
     engine: GestureEngine,
     isDragging: Boolean,
+    dragLocked: Boolean,
     hudMessage: String?,
+    systemConflictHint: String?,
     imeOpen: Boolean,
     hasUpdateBadge: Boolean = false,
+    pendingFileOfferCount: Int = 0,
+    bannerFileOffer: HostFileOfferItem? = null,
+    activeFileTransfer: ActiveTransferProgress? = null,
     onOpenConnect: () -> Unit,
+    onOpenFileTransfer: () -> Unit,
+    onDownloadBannerOffer: (String) -> Unit,
+    onDismissBannerOffer: () -> Unit,
     onOpenRemote: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenIme: () -> Unit,
@@ -77,11 +94,23 @@ fun TouchpadScreen(
     onToggleLiveMode: (Boolean) -> Unit,
     onTapModifier: (String, Boolean) -> Unit,
     onClickBarButton: (Byte, Boolean) -> Unit,
+    onDragHoldDown: () -> Unit,
+    onDragHoldUp: () -> Unit,
+    onDragLockToggle: (Boolean) -> Unit,
+    onGestureBarSwipe: (Byte) -> Unit,
+    onStartAppSwitcher: () -> Unit,
+    onEnableGestureBar: () -> Unit,
+    onOpenSystemGestureSettings: () -> Unit,
+    onDismissSystemConflict: (forever: Boolean) -> Unit,
     onKeyTap: (String) -> Unit,
     onSendText: (String) -> Unit,
     onBackspace: () -> Unit,
     onPushClipboard: () -> Unit,
+    onPushAndPasteClipboard: () -> Unit,
     onPullClipboard: () -> Unit,
+    onStepAppSwitcher: (Boolean) -> Unit,
+    onConfirmAppSwitcher: () -> Unit,
+    onCancelAppSwitcher: () -> Unit,
     onDismissOnboarding: () -> Unit,
 ) {
     val p = LocalPalmPalette.current
@@ -119,6 +148,12 @@ fun TouchpadScreen(
                 }
 
                 TopIconButton(
+                    icon = Icons.Rounded.SwapVert,
+                    desc = "文件互传",
+                    showBadge = pendingFileOfferCount > 0 || activeFileTransfer != null,
+                    onClick = onOpenFileTransfer,
+                )
+                TopIconButton(
                     icon = Icons.Rounded.GridView,
                     desc = "快捷与遥控",
                     onClick = onOpenRemote,
@@ -129,6 +164,147 @@ fun TouchpadScreen(
                     showBadge = hasUpdateBadge,
                     onClick = onOpenSettings,
                 )
+            }
+
+            // 1b. Compact active file transfer strip (tap to open full transfer sheet)
+            if (activeFileTransfer != null && !imeOpen) {
+                val dirLabel = if (activeFileTransfer.direction == TransferDirection.UPLOAD) "正在发送到电脑" else "正在保存到手机"
+                val speed = FileTransferManager.formatSpeed(activeFileTransfer.bytesPerSec)
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(p.accentSoft)
+                        .border(1.dp, p.accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                        .clickable(onClick = onOpenFileTransfer)
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "$dirLabel · ${activeFileTransfer.fileName}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = p.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        val rightLabel = buildString {
+                            if (activeFileTransfer.fraction >= 0f) {
+                                append("${(activeFileTransfer.fraction * 100).toInt()}%")
+                            }
+                            if (speed.isNotEmpty()) {
+                                if (isNotEmpty()) append(" · ")
+                                append(speed)
+                            }
+                        }
+                        if (rightLabel.isNotEmpty()) {
+                            Text(
+                                text = rightLabel,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = p.accent,
+                            )
+                        }
+                    }
+                    if (activeFileTransfer.fraction >= 0f) {
+                        LinearProgressIndicator(
+                            progress = { activeFileTransfer.fraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = p.accent,
+                            trackColor = p.surface,
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(999.dp)),
+                            color = p.accent,
+                            trackColor = p.surface,
+                        )
+                    }
+                }
+            } else if (bannerFileOffer != null && !imeOpen) {
+                // 1c. AirDrop-style incoming file offer banner from computer
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(p.surface)
+                        .border(1.dp, p.accent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenFileTransfer)
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(p.accentSoft),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Download,
+                            contentDescription = null,
+                            tint = p.accent,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "电脑发来文件",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.accent,
+                        )
+                        Text(
+                            text = "${bannerFileOffer.name} (${FileTransferManager.formatBytes(bannerFileOffer.size)})",
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.Medium,
+                            color = p.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(p.accent)
+                            .clickable { onDownloadBannerOffer(bannerFileOffer.id) }
+                            .padding(horizontal = 11.dp, vertical = 6.dp),
+                    ) {
+                        Text(
+                            text = "保存",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(CircleShape)
+                            .clickable(onClick = onDismissBannerOffer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "关闭",
+                            tint = p.textMuted,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                }
             }
 
             // 2. Conditional inline warning banner (Accessibility / Paused)
@@ -162,6 +338,71 @@ fun TouchpadScreen(
                 }
             }
 
+            // 2b. System multi-finger gesture conflict helper banner (auto-detected via ACTION_CANCEL)
+            if (systemConflictHint != null && !imeOpen) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(p.surface)
+                        .border(1.dp, p.accent.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = "检测到手机系统拦截了多指手势（如三指截屏/分屏）",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = p.textPrimary,
+                    )
+                    Text(
+                        text = systemConflictHint,
+                        fontSize = 11.5.sp,
+                        color = p.textSecondary,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (!prefs.showGestureBar) {
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(9.dp))
+                                    .background(p.accent)
+                                    .clickable {
+                                        onEnableGestureBar()
+                                        onDismissSystemConflict(false)
+                                    }
+                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                            ) {
+                                Text("开启防冲突手势栏", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(p.accentSoft)
+                                .clickable {
+                                    onOpenSystemGestureSettings()
+                                    onDismissSystemConflict(false)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text("去系统设置关闭", fontSize = 11.5.sp, color = p.accent, fontWeight = FontWeight.Medium)
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(p.surfaceElevated)
+                                .clickable { onDismissSystemConflict(true) }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                        ) {
+                            Text("不再提示", fontSize = 11.5.sp, color = p.textSecondary)
+                        }
+                    }
+                }
+            }
+
             // 3. Expansive Matte Touchpad Surface
             Box(
                 modifier = Modifier
@@ -170,7 +411,7 @@ fun TouchpadScreen(
             ) {
                 TouchpadSurface(
                     engine = engine,
-                    isDragging = isDragging,
+                    isDragging = isDragging || dragLocked,
                     modifier = Modifier.fillMaxSize(),
                 )
 
@@ -214,7 +455,7 @@ fun TouchpadScreen(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         Text(
-                            text = "轻点左键 · 双指滚动 / 轻点右键 · 双击按住拖拽 · 三指切桌面",
+                            text = "轻点左键 · 双指滚动 / 右键 · 下方防冲突条单指拖拽 / 切桌面 / 中键",
                             fontSize = 12.sp,
                             color = p.textSecondary,
                         )
@@ -249,9 +490,27 @@ fun TouchpadScreen(
                 }
             }
 
-            // 4. Optional Compact 48dp Hardware Click Bar
+            // 3b. Zero-conflict single-finger Gesture Bar (avoids Android OEM 3/4-finger screenshot/split-screen)
+            val gestureBarVisible = prefs.showGestureBar && !dockCollapsed && !imeOpen
+            if (gestureBarVisible) {
+                AntiConflictGestureBar(
+                    dragLocked = dragLocked,
+                    lastTouchpadMoveMs = { engine.lastPointerMoveWallMs },
+                    onDragHoldDown = onDragHoldDown,
+                    onDragHoldUp = onDragHoldUp,
+                    onDragLockToggle = onDragLockToggle,
+                    onGestureSwipe = onGestureBarSwipe,
+                    onRailTap = onStartAppSwitcher,
+                    onMiddleButton = { down -> onClickBarButton(ProtocolV2.BTN_MIDDLE, down) },
+                )
+            }
+
+            // 4. Optional Compact 48dp Hardware Click Bar (shows Left|Right when Gesture Bar already provides Middle)
             if (prefs.showClickBar && !imeOpen) {
-                CompactClickBar(onButton = onClickBarButton)
+                CompactClickBar(
+                    showMiddle = !gestureBarVisible,
+                    onButton = onClickBarButton,
+                )
             }
 
             // 5. Compact Bottom Action Dock (single sleek row, collapsible)
@@ -336,14 +595,26 @@ fun TouchpadScreen(
         if (imeOpen) {
             ImeInputOverlay(
                 liveMode = prefs.imeLiveMode,
+                clipboardEnabled = connState.clipboardEnabled,
                 modifiers = connState.modifiers,
                 onToggleLiveMode = onToggleLiveMode,
                 onTapModifier = onTapModifier,
                 onKeyTap = onKeyTap,
                 onSendText = onSendText,
                 onBackspace = onBackspace,
+                onPastePhoneClipboard = onPushAndPasteClipboard,
                 onClose = onCloseIme,
                 modifier = Modifier.align(Alignment.BottomCenter),
+            )
+        }
+
+        // 7. Interactive OS App Switcher Overlay (⌘+Tab / Alt+Tab step-through)
+        if (connState.appSwitcherActive) {
+            AppSwitcherOverlay(
+                hostOs = connState.hostOs,
+                onStep = onStepAppSwitcher,
+                onConfirm = onConfirmAppSwitcher,
+                onCancel = onCancelAppSwitcher,
             )
         }
     }

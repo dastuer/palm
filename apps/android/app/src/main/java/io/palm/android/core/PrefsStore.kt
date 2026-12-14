@@ -40,13 +40,19 @@ data class AppPrefs(
     val tapAndDrag: Boolean = true,
     val longPressDrag: Boolean = true,
     val longPressMs: Int = 420,
+    val threeFingerMiddleClick: Boolean = true,
+    val threeFingerDrag: Boolean = false,
+    val showGestureBar: Boolean = true,
     val pinchToZoom: Boolean = true,
     val showClickBar: Boolean = false,
+    val immersiveFullscreen: Boolean = false,
+    val volumeKeysControlHost: Boolean = true,
     val hapticsEnabled: Boolean = true,
     val keepScreenOn: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val imeLiveMode: Boolean = true,
     val onboardingDismissed: Boolean = false,
+    val gestureConflictTipDismissed: Boolean = false,
     val updateChannel: UpdateChannel = UpdateChannel.STABLE,
     val autoCheckUpdates: Boolean = true,
     val updateSource: String = "",
@@ -84,13 +90,19 @@ class PrefsStore(context: Context) {
             .putBoolean("tap_drag", next.tapAndDrag)
             .putBoolean("lp_drag", next.longPressDrag)
             .putInt("lp_ms", next.longPressMs)
+            .putBoolean("three_mid_click", next.threeFingerMiddleClick)
+            .putBoolean("three_drag", next.threeFingerDrag)
+            .putBoolean("gesture_bar", next.showGestureBar)
             .putBoolean("pinch_zoom", next.pinchToZoom)
             .putBoolean("click_bar", next.showClickBar)
+            .putBoolean("immersive_fs", next.immersiveFullscreen)
+            .putBoolean("vol_keys_host", next.volumeKeysControlHost)
             .putBoolean("haptics", next.hapticsEnabled)
             .putBoolean("keep_on", next.keepScreenOn)
             .putString("theme", next.themeMode.name)
             .putBoolean("ime_live", next.imeLiveMode)
             .putBoolean("onboarded", next.onboardingDismissed)
+            .putBoolean("conflict_tip_dismissed", next.gestureConflictTipDismissed)
             .putString("update_channel", next.updateChannel.id)
             .putBoolean("auto_check_updates", next.autoCheckUpdates)
             .putString("update_source", next.updateSource)
@@ -146,14 +158,20 @@ class PrefsStore(context: Context) {
         tapAndDrag = sp.getBoolean("tap_drag", true),
         longPressDrag = sp.getBoolean("lp_drag", true),
         longPressMs = sp.getInt("lp_ms", 420),
+        threeFingerMiddleClick = sp.getBoolean("three_mid_click", true),
+        threeFingerDrag = sp.getBoolean("three_drag", false),
+        showGestureBar = sp.getBoolean("gesture_bar", true),
         pinchToZoom = sp.getBoolean("pinch_zoom", true),
         showClickBar = sp.getBoolean("click_bar", false),
+        immersiveFullscreen = sp.getBoolean("immersive_fs", false),
+        volumeKeysControlHost = sp.getBoolean("vol_keys_host", true),
         hapticsEnabled = sp.getBoolean("haptics", true),
         keepScreenOn = sp.getBoolean("keep_on", true),
         themeMode = runCatching { ThemeMode.valueOf(sp.getString("theme", "SYSTEM") ?: "SYSTEM") }
             .getOrDefault(ThemeMode.SYSTEM),
         imeLiveMode = sp.getBoolean("ime_live", true),
         onboardingDismissed = sp.getBoolean("onboarded", false),
+        gestureConflictTipDismissed = sp.getBoolean("conflict_tip_dismissed", false),
         updateChannel = UpdateChannel.parse(sp.getString("update_channel", "stable")),
         autoCheckUpdates = sp.getBoolean("auto_check_updates", true),
         updateSource = sp.getString("update_source", "") ?: "",
@@ -192,5 +210,15 @@ class PrefsStore(context: Context) {
             })
         }
         sp.edit().putString("hosts_v2", arr.toString()).apply()
+    }
+
+    companion object {
+        @Volatile
+        private var instance: PrefsStore? = null
+
+        fun shared(context: Context): PrefsStore =
+            instance ?: synchronized(this) {
+                instance ?: PrefsStore(context.applicationContext).also { instance = it }
+            }
     }
 }

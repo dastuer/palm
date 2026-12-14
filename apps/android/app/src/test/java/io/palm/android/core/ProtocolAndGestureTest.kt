@@ -1,5 +1,6 @@
 package io.palm.android.core
 
+import io.palm.android.ui.classifyRailSwipe
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -354,5 +355,85 @@ class ProtocolAndGestureTest {
 
         val customBeta = UpdateLogic.selectBestRelease(manifestJson, UpdateChannel.BETA, null)
         assertEquals("2.3.0-beta.1", customBeta!!.version)
+    }
+
+    @Test
+    fun multiFingerSwipeDirectionClassificationWorks() {
+        assertEquals(null, GestureMath.classifySwipeDirection(10f, 10f, 34f))
+        assertEquals(ProtocolV2.DIR_RIGHT, GestureMath.classifySwipeDirection(40f, 5f, 34f))
+        assertEquals(ProtocolV2.DIR_LEFT, GestureMath.classifySwipeDirection(-40f, -8f, 34f))
+        assertEquals(ProtocolV2.DIR_UP, GestureMath.classifySwipeDirection(4f, -38f, 34f))
+        assertEquals(ProtocolV2.DIR_DOWN, GestureMath.classifySwipeDirection(-6f, 42f, 34f))
+
+        // Anti-conflict single-finger gesture rail classification
+        assertEquals(null, classifyRailSwipe(12f, 8f))
+        assertEquals(ProtocolV2.DIR_LEFT, classifyRailSwipe(-32f, 6f))
+        assertEquals(ProtocolV2.DIR_RIGHT, classifyRailSwipe(34f, -4f))
+        assertEquals(ProtocolV2.DIR_UP, classifyRailSwipe(5f, -25f))
+        assertEquals(ProtocolV2.DIR_DOWN, classifyRailSwipe(-4f, 24f))
+    }
+
+    @Test
+    fun shareLinkExtractorHandlesChineseAppSharesAndRejectsUnsafeSchemes() {
+        assertEquals(
+            "https://b23.tv/abc123",
+            ShareLinkExtractor.extractFirstHttpUrl("【超好用工具】 https://b23.tv/abc123。复制打开"),
+        )
+        assertEquals(
+            "https://zh.wikipedia.org/wiki/触控板",
+            ShareLinkExtractor.extractFirstHttpUrl("词条：https://zh.wikipedia.org/wiki/触控板，很好看"),
+        )
+        assertEquals(
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+            ShareLinkExtractor.extractFirstHttpUrl("看看这个 https://en.wikipedia.org/wiki/Rust_(programming_language))"),
+        )
+        assertEquals(
+            "http://192.168.1.5:8080/a?x=1&y=2",
+            ShareLinkExtractor.extractFirstHttpUrl("http://192.168.1.5:8080/a?x=1&y=2"),
+        )
+        assertEquals(null, ShareLinkExtractor.extractFirstHttpUrl("file:///etc/passwd"))
+        assertEquals(null, ShareLinkExtractor.extractFirstHttpUrl("javascript:alert(1)"))
+        assertEquals(null, ShareLinkExtractor.extractFirstHttpUrl("这是一段普通纯文本"))
+    }
+
+    @Test
+    fun protocolV2BuildersEncodeNewControlMessages() {
+        val pasteClip = ProtocolV2.clipboardSet("654321", paste = true)
+        assertEquals("clipboard_set", pasteClip.getString("type"))
+        assertEquals("654321", pasteClip.getString("text"))
+        assertEquals(true, pasteClip.getBoolean("paste"))
+
+        val imgClip = ProtocolV2.clipboardSetImage("image/png", "iVBORw0KGgo=", paste = true)
+        assertEquals("clipboard_set_image", imgClip.getString("type"))
+        assertEquals("image/png", imgClip.getString("mime"))
+        assertEquals("iVBORw0KGgo=", imgClip.getString("data_b64"))
+        assertEquals(true, imgClip.getBoolean("paste"))
+
+        val openUrl = ProtocolV2.openUrl("https://example.com")
+        assertEquals("open_url", openUrl.getString("type"))
+        assertEquals("https://example.com", openUrl.getString("url"))
+
+        val prefs = ProtocolV2.updatePrefs(g4Up = "show_desktop", g4Right = "space_right")
+        assertEquals("update_prefs", prefs.getString("type"))
+        assertEquals("show_desktop", prefs.getString("g4_up"))
+        assertEquals("space_right", prefs.getString("g4_right"))
+        assertTrue(!prefs.has("g3_up"))
+
+        val ack = ProtocolV2.fileAck("abc123", "downloaded")
+        assertEquals("file_ack", ack.getString("type"))
+        assertEquals("abc123", ack.getString("id"))
+        assertEquals("downloaded", ack.getString("status"))
+    }
+
+    @Test
+    fun fileTransferEncodingAndFormattingWork() {
+        val encoded = ProtocolV2.percentEncodeFilename("项目报告 2026.pdf")
+        assertEquals("%E9%A1%B9%E7%9B%AE%E6%8A%A5%E5%91%8A%202026.pdf", encoded)
+        assertEquals("plain_file-1.txt", ProtocolV2.percentEncodeFilename("plain_file-1.txt"))
+
+        assertEquals("512 B", FileTransferManager.formatBytes(512))
+        assertEquals("2.0 KB", FileTransferManager.formatBytes(2048))
+        assertEquals("1.5 MB", FileTransferManager.formatBytes(1572864))
+        assertEquals("1.00 GB", FileTransferManager.formatBytes(1073741824))
     }
 }

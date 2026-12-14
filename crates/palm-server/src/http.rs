@@ -1,17 +1,20 @@
 //! Public LAN HTTP router — strictly minimal surface area.
 //!
 //! Exposes ONLY:
-//! - `GET /`       : clean landing/status page (no admin controls, no tokens)
-//! - `GET /health` : non-sensitive discovery probe
-//! - `GET /ws`     : Protocol v2 WebSocket endpoint
+//! - `GET /`                 : clean landing/status page (no admin controls, no tokens)
+//! - `GET /health`           : non-sensitive discovery probe
+//! - `GET /ws`               : Protocol v2 WebSocket endpoint
+//! - `GET /api/files`        : active-session authenticated file offer list
+//! - `POST /api/files/upload`: active-session authenticated streaming file upload (up to 2 GB)
+//! - `GET /api/files/{id}`   : active-session authenticated streaming file download
 //!
 //! All admin/pairing/device-management APIs live exclusively on the local Unix Domain Socket (`admin.rs`).
 
 use std::sync::Arc;
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 
 use crate::hub::Hub;
@@ -74,9 +77,16 @@ async fn health(State(hub): State<Arc<Hub>>) -> Response {
 }
 
 pub fn public_router(hub: Arc<Hub>) -> Router {
+    let upload_route = Router::new()
+        .route("/api/files/upload", post(crate::files::upload_file))
+        .layer(DefaultBodyLimit::disable());
+
     Router::new()
         .route("/", get(landing))
         .route("/health", get(health))
         .route("/ws", get(crate::ws::ws_upgrade))
+        .route("/api/files", get(crate::files::list_files))
+        .route("/api/files/{id}", get(crate::files::download_file))
+        .merge(upload_route)
         .with_state(hub)
 }

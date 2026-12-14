@@ -6,11 +6,16 @@ struct SettingsView: View {
     @State private var serverName: String = ""
     @State private var portText: String = "8787"
     @State private var clipboardEnabled: Bool = true
+    @State private var downloadDir: String = ""
     @State private var naturalScroll: Bool = true
     @State private var g3Up: String = "mission_control"
     @State private var g3Down: String = "app_expose"
     @State private var g3Left: String = "space_left"
     @State private var g3Right: String = "space_right"
+    @State private var g4Up: String = "mission_control"
+    @State private var g4Down: String = "app_expose"
+    @State private var g4Left: String = "space_left"
+    @State private var g4Right: String = "space_right"
     @State private var updateChannel: UpdateChannel = .stable
     @State private var autoCheckUpdates: Bool = true
     @State private var updateSource: String = ""
@@ -71,14 +76,43 @@ struct SettingsView: View {
                     set: { model.setLaunchAtLogin($0) }
                 ))
                 Toggle("允许手机与电脑同步剪贴板", isOn: $clipboardEnabled)
+
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("文件接收目录")
+                            .font(.system(size: 13))
+                        Text(displayDownloadDir)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    Spacer()
+                    Button("更改…") {
+                        model.chooseDownloadDir { chosen in
+                            downloadDir = chosen
+                        }
+                    }
+                    .controlSize(.small)
+                    if !downloadDir.isEmpty {
+                        Button("恢复默认") {
+                            downloadDir = ""
+                        }
+                        .controlSize(.small)
+                    }
+                }
             }
 
-            Section("触控与三指手势") {
+            Section("触控与多指手势") {
                 Toggle("自然滚动（内容跟随手指方向）", isOn: $naturalScroll)
                 gesturePicker("三指上滑", selection: $g3Up)
                 gesturePicker("三指下滑", selection: $g3Down)
                 gesturePicker("三指左滑", selection: $g3Left)
                 gesturePicker("三指右滑", selection: $g3Right)
+                gesturePicker("四指上滑", selection: $g4Up)
+                gesturePicker("四指下滑", selection: $g4Down)
+                gesturePicker("四指左滑", selection: $g4Left)
+                gesturePicker("四指右滑", selection: $g4Right)
             }
 
             Section("软件更新") {
@@ -369,6 +403,16 @@ struct SettingsView: View {
         }
     }
 
+    private var displayDownloadDir: String {
+        let raw = downloadDir.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolved = raw.isEmpty ? (model.snapshot?.download_dir ?? "~/Downloads") : raw
+        let home = NSHomeDirectory()
+        if resolved.hasPrefix(home) {
+            return "~" + resolved.dropFirst(home.count)
+        }
+        return resolved
+    }
+
     private func syncFromSnapshot() {
         updateChannel = model.updater.channel
         autoCheckUpdates = model.updater.autoCheckEnabled
@@ -378,11 +422,17 @@ struct SettingsView: View {
         serverName = snap.server_name
         portText = String(snap.port)
         clipboardEnabled = snap.clipboard_enabled
+        let defaultDl = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first?.path ?? ""
+        downloadDir = (snap.download_dir == defaultDl) ? "" : snap.download_dir
         naturalScroll = snap.prefs.natural_scroll
         g3Up = snap.prefs.g3_up
         g3Down = snap.prefs.g3_down
         g3Left = snap.prefs.g3_left
         g3Right = snap.prefs.g3_right
+        g4Up = snap.prefs.g4_up
+        g4Down = snap.prefs.g4_down
+        g4Left = snap.prefs.g4_left
+        g4Right = snap.prefs.g4_right
         updateChannel = UpdateChannel.parse(snap.update_channel)
         autoCheckUpdates = snap.auto_check_updates
         updateSource = snap.update_source
@@ -398,6 +448,7 @@ struct SettingsView: View {
         var patch: [String: Any] = [
             "server_name": serverName.trimmingCharacters(in: .whitespacesAndNewlines),
             "clipboard_enabled": clipboardEnabled,
+            "download_dir": downloadDir.trimmingCharacters(in: .whitespacesAndNewlines),
             "update_channel": updateChannel.rawValue,
             "auto_check_updates": autoCheckUpdates,
             "update_source": trimmedSource,
@@ -406,6 +457,10 @@ struct SettingsView: View {
             "g3_down": g3Down,
             "g3_left": g3Left,
             "g3_right": g3Right,
+            "g4_up": g4Up,
+            "g4_down": g4Down,
+            "g4_left": g4Left,
+            "g4_right": g4Right,
         ]
         if let port = Int(portText.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(port) {
             patch["port"] = port

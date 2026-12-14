@@ -42,6 +42,7 @@ struct ConfigPatch {
     server_name: Option<String>,
     port: Option<u16>,
     clipboard_enabled: Option<bool>,
+    download_dir: Option<String>,
     update_channel: Option<String>,
     auto_check_updates: Option<bool>,
     update_source: Option<String>,
@@ -50,6 +51,15 @@ struct ConfigPatch {
     g3_down: Option<String>,
     g3_left: Option<String>,
     g3_right: Option<String>,
+    g4_up: Option<String>,
+    g4_down: Option<String>,
+    g4_left: Option<String>,
+    g4_right: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SendFilesReq {
+    paths: Vec<String>,
 }
 
 async fn get_status(State(hub): State<Arc<Hub>>, Query(q): Query<StatusQuery>) -> Response {
@@ -172,6 +182,12 @@ async fn update_config(State(hub): State<Arc<Hub>>, Json(patch): Json<ConfigPatc
         if let Some(v) = patch.clipboard_enabled {
             cfg.server.clipboard_enabled = v;
         }
+        if let Some(dir) = patch.download_dir {
+            let trimmed = dir.trim();
+            if trimmed.len() <= 1024 {
+                cfg.server.download_dir = trimmed.to_string();
+            }
+        }
         if let Some(ch) = patch.update_channel {
             cfg.server.update_channel = UpdateChannel::parse(&ch).as_str().to_string();
         }
@@ -198,6 +214,18 @@ async fn update_config(State(hub): State<Arc<Hub>>, Json(patch): Json<ConfigPatc
         }
         if let Some(v) = patch.g3_right {
             cfg.prefs.g3_right = v;
+        }
+        if let Some(v) = patch.g4_up {
+            cfg.prefs.g4_up = v;
+        }
+        if let Some(v) = patch.g4_down {
+            cfg.prefs.g4_down = v;
+        }
+        if let Some(v) = patch.g4_left {
+            cfg.prefs.g4_left = v;
+        }
+        if let Some(v) = patch.g4_right {
+            cfg.prefs.g4_right = v;
         }
         if let Err(e) = cfg.save(&hub.cfg_path) {
             return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
@@ -252,6 +280,54 @@ async fn admin_check_update(
     }
 }
 
+async fn send_files(State(hub): State<Arc<Hub>>, Json(body): Json<SendFilesReq>) -> Response {
+    if body.paths.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "未选择任何文件" })),
+        )
+            .into_response();
+    }
+    let mut offers = Vec::new();
+    let mut errors = Vec::new();
+    for raw in body.paths.iter().take(50) {
+        let p = Path::new(raw);
+        match hub.offer_file_to_client(p) {
+            Ok(offer) => offers.push(offer),
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    if offers.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": errors.first().cloned().unwrap_or_else(|| "没有可发送的文件".into())
+            })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({
+        "ok": true,
+        "offers": offers,
+        "skipped": errors,
+    }))
+    .into_response()
+}
+
+async fn remove_transfer(
+    State(hub): State<Arc<Hub>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let ok = hub.remove_transfer(&id);
+    Json(serde_json::json!({ "ok": ok })).into_response()
+}
+
+async fn clear_transfers(State(hub): State<Arc<Hub>>) -> Response {
+    hub.clear_completed_transfers();
+    Json(serde_json::json!({ "ok": true })).into_response()
+}
+
 async fn shutdown(State(hub): State<Arc<Hub>>) -> Response {
     let _ = hub.shutdown_tx.send(());
     Json(serde_json::json!({ "ok": true })).into_response()
@@ -270,6 +346,9 @@ pub fn admin_router(hub: Arc<Hub>) -> Router {
         .route("/admin/config", post(update_config))
         .route("/admin/trust/request", post(request_trust))
         .route("/admin/update/check", get(admin_check_update))
+        .route("/admin/files/send", post(send_files))
+        .route("/admin/files/{id}/remove", post(remove_transfer))
+        .route("/admin/files/clear", post(clear_transfers))
         .route("/admin/shutdown", post(shutdown))
         .with_state(hub)
 }

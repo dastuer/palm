@@ -624,6 +624,48 @@ impl InputBackend for WindowsBackend {
         Ok(())
     }
 
+    fn clipboard_set_image(&mut self, mime: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let canonical = crate::validate_image_payload(mime, bytes)?;
+        let ext = if canonical == "image/png" { "png" } else { "jpg" };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = std::env::temp_dir().join(format!(
+            "palm-clip-{}-{stamp}.{ext}",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_path, bytes)?;
+        let status = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-STA",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Drawing.Image]::FromFile($env:PALM_CLIP_IMG); try { [System.Windows.Forms.Clipboard]::SetImage($img) } finally { $img.Dispose() }",
+            ])
+            .env("PALM_CLIP_IMG", &tmp_path)
+            .status();
+        let _ = std::fs::remove_file(&tmp_path);
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => anyhow::bail!("powershell clipboard image failed: {s}"),
+            Err(e) => anyhow::bail!("failed to launch powershell for image clipboard: {e}"),
+        }
+    }
+
+    fn open_url(&self, url: &str) -> anyhow::Result<()> {
+        let safe = crate::validate_http_url(url)?;
+        // Pass URL directly to url.dll without cmd.exe shell interpretation.
+        let status = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", &safe])
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("open url failed: {status}");
+        }
+        Ok(())
+    }
+
     fn trusted(&self) -> bool {
         // Windows UIPI cannot be reliably queried ahead of time; elevated windows require Run as Administrator.
         true

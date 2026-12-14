@@ -19,9 +19,14 @@ use crate::hub::Hub;
 struct Recorded {
     moves: Vec<(f64, f64)>,
     scrolls: Vec<(ScrollPhase, f64, f64, bool)>,
+    buttons: Vec<(MouseBtn, ButtonAction, u8)>,
+    gestures: Vec<String>,
     media: Vec<MediaAction>,
     releases: usize,
+    pastes: usize,
     clipboard: String,
+    clipboard_image: Option<(String, Vec<u8>)>,
+    opened_urls: Vec<String>,
 }
 
 struct MockBackend(Arc<Mutex<Recorded>>);
@@ -41,13 +46,15 @@ impl InputBackend for MockBackend {
         self.0.lock().unwrap().scrolls.push((phase, dx, dy, natural));
         Ok(())
     }
-    fn button(&mut self, _btn: MouseBtn, _action: ButtonAction, _count: u8) -> anyhow::Result<()> {
+    fn button(&mut self, btn: MouseBtn, action: ButtonAction, count: u8) -> anyhow::Result<()> {
+        self.0.lock().unwrap().buttons.push((btn, action, count));
         Ok(())
     }
     fn pinch(&mut self, _phase: ScrollPhase, _delta_permille: i16) -> anyhow::Result<()> {
         Ok(())
     }
-    fn gesture(&mut self, _action: &str) -> anyhow::Result<()> {
+    fn gesture(&mut self, action: &str) -> anyhow::Result<()> {
+        self.0.lock().unwrap().gestures.push(action.to_string());
         Ok(())
     }
     fn set_modifiers(&mut self, _mods: ModifierState) -> anyhow::Result<()> {
@@ -72,6 +79,20 @@ impl InputBackend for MockBackend {
     }
     fn clipboard_set(&mut self, text: &str) -> anyhow::Result<()> {
         self.0.lock().unwrap().clipboard = text.to_string();
+        Ok(())
+    }
+    fn clipboard_set_image(&mut self, mime: &str, bytes: &[u8]) -> anyhow::Result<()> {
+        let canonical = palm_input::validate_image_payload(mime, bytes)?;
+        self.0.lock().unwrap().clipboard_image = Some((canonical.to_string(), bytes.to_vec()));
+        Ok(())
+    }
+    fn open_url(&self, url: &str) -> anyhow::Result<()> {
+        let safe = palm_input::validate_http_url(url)?;
+        self.0.lock().unwrap().opened_urls.push(safe);
+        Ok(())
+    }
+    fn paste(&mut self) -> anyhow::Result<()> {
+        self.0.lock().unwrap().pastes += 1;
         Ok(())
     }
     fn trusted(&self) -> bool {
@@ -164,6 +185,10 @@ async fn full_v2_security_pairing_takeover_and_revoke_flow() {
             g3_down: None,
             g3_left: None,
             g3_right: None,
+            g4_up: None,
+            g4_down: None,
+            g4_left: None,
+            g4_right: None,
         },
     )
     .await;
@@ -227,6 +252,7 @@ async fn full_v2_security_pairing_takeover_and_revoke_flow() {
         &mut phone1,
         &ClientMessage::ClipboardSet {
             text: "hello-palm".into(),
+            paste: false,
         },
     )
     .await;
@@ -403,6 +429,312 @@ async fn udp_fast_path_authenticates_and_recovers_dropped_packets() {
     let sum_y: f64 = moves.iter().map(|m| m.1).sum();
     assert!((sum_x - 5.5).abs() < 1e-6, "expected 5.5, got {sum_x} ({moves:?})");
     assert!((sum_y - (-1.25)).abs() < 1e-6, "expected -1.25, got {sum_y} ({moves:?})");
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn four_finger_gestures_middle_click_paste_image_and_open_url() {
+    use palm_protocol::GestureDir;
+
+    let (hub, rec, port, dir) = start_test_server().await;
+    let tok = hub.security.rotate_token();
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+
+    send_cli(
+        &mut ws,
+        &ClientMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            device_id: "phone-v2".into(),
+            device_name: "Pixel 9".into(),
+            platform: "android".into(),
+            app_version: "2.2.0".into(),
+        },
+    )
+    .await;
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::Welcome { .. }));
+    send_cli(&mut ws, &ClientMessage::PairToken { token: tok }).await;
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::PairOk { .. }));
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::MediaStatus { .. }));
+
+    // 1. Update 4-finger gesture mapping and trigger 4-finger swipe + middle-click.
+    send_cli(
+        &mut ws,
+        &ClientMessage::UpdatePrefs {
+            natural_scroll: None,
+            g3_up: None,
+            g3_down: None,
+            g3_left: None,
+            g3_right: None,
+            g4_up: Some("show_desktop".into()),
+            g4_down: None,
+            g4_left: Some("space_left".into()),
+            g4_right: None,
+        },
+    )
+    .await;
+    match recv_srv(&mut ws).await {
+        ServerMessage::HostStatus { prefs, .. } => {
+            assert_eq!(prefs.g4_up, "show_desktop");
+            assert_eq!(prefs.g4_left, "space_left");
+        }
+        other => panic!("expected HostStatus, got {other:?}"),
+    }
+
+    let g4 = PointerEvent::Gesture {
+        fingers: 4,
+        dir: GestureDir::Up,
+    };
+    ws.send(TMsg::Binary(g4.encode().into())).await.unwrap();
+    let mid = PointerEvent::Button {
+        btn: MouseBtn::Middle,
+        action: ButtonAction::Click,
+        count: 1,
+    };
+    ws.send(TMsg::Binary(mid.encode().into())).await.unwrap();
+
+    // 2. Send & Paste text clipboard.
+    send_cli(
+        &mut ws,
+        &ClientMessage::ClipboardSet {
+            text: "123456".into(),
+            paste: true,
+        },
+    )
+    .await;
+    match recv_srv(&mut ws).await {
+        ServerMessage::ActionAck { action, .. } => assert_eq!(action, "clipboard_paste"),
+        other => panic!("expected ActionAck clipboard_paste, got {other:?}"),
+    }
+
+    // 3. Valid PNG image clipboard with paste=true.
+    // "\x89PNG\r\n\x1a\n" base64 = "iVBORw0KGgo="
+    send_cli(
+        &mut ws,
+        &ClientMessage::ClipboardSetImage {
+            mime: "image/png".into(),
+            data_b64: "iVBORw0KGgo=".into(),
+            paste: true,
+        },
+    )
+    .await;
+    match recv_srv(&mut ws).await {
+        ServerMessage::ActionAck { action, .. } => assert_eq!(action, "clipboard_image_paste"),
+        other => panic!("expected ActionAck clipboard_image_paste, got {other:?}"),
+    }
+
+    // 4. Open valid HTTPS URL -> ActionAck; reject file:// -> bad_url error.
+    send_cli(
+        &mut ws,
+        &ClientMessage::OpenUrl {
+            url: "https://example.com/palm?from=phone".into(),
+        },
+    )
+    .await;
+    match recv_srv(&mut ws).await {
+        ServerMessage::ActionAck { action, .. } => assert_eq!(action, "open_url"),
+        other => panic!("expected ActionAck open_url, got {other:?}"),
+    }
+
+    send_cli(
+        &mut ws,
+        &ClientMessage::OpenUrl {
+            url: "file:///etc/passwd".into(),
+        },
+    )
+    .await;
+    match recv_srv(&mut ws).await {
+        ServerMessage::Error { code, .. } => assert_eq!(code, "bad_url"),
+        other => panic!("expected bad_url error, got {other:?}"),
+    }
+
+    {
+        let r = rec.lock().unwrap();
+        assert_eq!(r.gestures, vec!["show_desktop"]);
+        assert_eq!(r.buttons, vec![(MouseBtn::Middle, ButtonAction::Click, 1)]);
+        assert_eq!(r.clipboard, "123456");
+        assert_eq!(r.pastes, 2);
+        assert_eq!(
+            r.clipboard_image,
+            Some(("image/png".into(), b"\x89PNG\r\n\x1a\n".to_vec()))
+        );
+        assert_eq!(r.opened_urls, vec!["https://example.com/palm?from=phone"]);
+    }
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn bidirectional_file_transfer_auth_upload_offer_and_download() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+
+    let (hub, _rec, port, dir) = start_test_server().await;
+    let dl_dir = dir.join("downloads");
+    {
+        let mut cfg = hub.cfg.write().unwrap();
+        cfg.server.download_dir = dl_dir.display().to_string();
+    }
+
+    // 0. Unauthenticated requests to /api/files* MUST return 401.
+    let app = crate::http::public_router(hub.clone());
+    let unauth = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/files")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    // Connect & authenticate via WS to obtain per-session file_token.
+    let tok = hub.security.rotate_token();
+    let url = format!("ws://127.0.0.1:{port}/ws");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&url).await.unwrap();
+    send_cli(
+        &mut ws,
+        &ClientMessage::Hello {
+            protocol: PROTOCOL_VERSION,
+            device_id: "phone-ft".into(),
+            device_name: "Pixel 9".into(),
+            platform: "android".into(),
+            app_version: "2.2.0".into(),
+        },
+    )
+    .await;
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::Welcome { .. }));
+    send_cli(&mut ws, &ClientMessage::PairToken { token: tok }).await;
+    let file_token = match recv_srv(&mut ws).await {
+        ServerMessage::PairOk { file_token, .. } => {
+            file_token.expect("PairOk must include per-session file_token")
+        }
+        other => panic!("expected PairOk, got {other:?}"),
+    };
+    assert!(matches!(recv_srv(&mut ws).await, ServerMessage::MediaStatus { .. }));
+
+    // 1. Client -> Server streaming upload with UTF-8 filename + path traversal attempt.
+    let payload = b"Hello Palm bidirectional transfer! \x00\x01\x02\xFF".to_vec();
+    let encoded_name = crate::files::percent_encode_utf8("../../旅行笔记 2026.txt");
+    let up_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/files/upload")
+                .header(header::AUTHORIZATION, format!("Bearer {file_token}"))
+                .header("x-palm-filename", encoded_name.clone())
+                .header("x-palm-mime", "text/plain")
+                .body(Body::from(payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp.status(), StatusCode::OK);
+    let up_bytes = to_bytes(up_resp.into_body(), 1024 * 1024).await.unwrap();
+    let up_json: serde_json::Value = serde_json::from_slice(&up_bytes).unwrap();
+    assert_eq!(up_json["name"], "旅行笔记 2026.txt");
+    assert_eq!(up_json["size"], payload.len() as u64);
+    assert_eq!(std::fs::read(dl_dir.join("旅行笔记 2026.txt")).unwrap(), payload);
+
+    // Second upload with same name must not overwrite (gets " (1)").
+    let up_resp2 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/files/upload")
+                .header(header::AUTHORIZATION, format!("Bearer {file_token}"))
+                .header("x-palm-filename", encoded_name)
+                .body(Body::from(b"second copy".to_vec()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(up_resp2.status(), StatusCode::OK);
+    let up_bytes2 = to_bytes(up_resp2.into_body(), 1024 * 1024).await.unwrap();
+    let up_json2: serde_json::Value = serde_json::from_slice(&up_bytes2).unwrap();
+    assert_eq!(up_json2["name"], "旅行笔记 2026 (1).txt");
+    assert_eq!(std::fs::read(dl_dir.join("旅行笔记 2026 (1).txt")).unwrap(), b"second copy");
+
+    // 2. Server -> Client file offer pushes live WS `FileOffer` and serves via streaming HTTP.
+    let src_file = dir.join("电脑演示文稿.pdf");
+    let pdf_bytes = b"%PDF-1.7\nPalm host file transfer test payload\n".to_vec();
+    std::fs::write(&src_file, &pdf_bytes).unwrap();
+    let offer = hub.offer_file_to_client(&src_file).unwrap();
+    match recv_srv(&mut ws).await {
+        ServerMessage::FileOffer { id, name, size, mime, .. } => {
+            assert_eq!(id, offer.id);
+            assert_eq!(name, "电脑演示文稿.pdf");
+            assert_eq!(size, pdf_bytes.len() as u64);
+            assert_eq!(mime, "application/pdf");
+        }
+        other => panic!("expected FileOffer over WS, got {other:?}"),
+    }
+
+    // List endpoint shows the offer without leaking host filesystem paths.
+    let list_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/files")
+                .header(header::AUTHORIZATION, format!("Bearer {file_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(list_resp.status(), StatusCode::OK);
+    let list_text = String::from_utf8(to_bytes(list_resp.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(list_text.contains(&offer.id));
+    assert!(!list_text.contains(&dir.display().to_string()), "LAN API must never leak host path");
+
+    // Streaming download returns exact bytes.
+    let dl_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/files/{}", offer.id))
+                .header(header::AUTHORIZATION, format!("Bearer {file_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(dl_resp.status(), StatusCode::OK);
+    let dl_bytes = to_bytes(dl_resp.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(dl_bytes.as_ref(), pdf_bytes.as_slice());
+
+    // Client sends FileAck("downloaded") -> status updates on server.
+    send_cli(
+        &mut ws,
+        &ClientMessage::FileAck {
+            id: offer.id.clone(),
+            status: "downloaded".into(),
+        },
+    )
+    .await;
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    let offers = hub.files.list_active_offers();
+    assert_eq!(offers[0].status, "downloaded");
+
+    // 3. Disconnecting immediately revokes file_token.
+    let _ = ws.close(None).await;
+    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    let revoked = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/files")
+                .header(header::AUTHORIZATION, format!("Bearer {file_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
 
     let _ = std::fs::remove_dir_all(dir);
 }

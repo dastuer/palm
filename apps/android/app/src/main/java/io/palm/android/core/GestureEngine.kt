@@ -151,11 +151,24 @@ object GestureMath {
         val denom = prevDistDp.coerceAtLeast(PINCH_MIN_DENOM_DP)
         return ((curDistDp - prevDistDp) / denom) * 1000f
     }
+
+    /**
+     * Classify a 3- or 4-finger swipe displacement into cardinal ProtocolV2 direction once threshold is crossed.
+     */
+    fun classifySwipeDirection(dxDp: Float, dyDp: Float, thresholdDp: Float): Byte? {
+        if (hypot(dxDp.toDouble(), dyDp.toDouble()) < thresholdDp) return null
+        return if (abs(dxDp) > abs(dyDp)) {
+            if (dxDp > 0f) ProtocolV2.DIR_RIGHT else ProtocolV2.DIR_LEFT
+        } else {
+            if (dyDp < 0f) ProtocolV2.DIR_UP else ProtocolV2.DIR_DOWN
+        }
+    }
 }
 
 enum class HapticCue {
     Tap,
     RightClick,
+    MiddleClick,
     DragStart,
     DragEnd,
     Pinch,
@@ -182,11 +195,26 @@ class GestureEngine(
     private val onGestureHud: (String) -> Unit = {},
     private val onFirstTouch: () -> Unit = {},
     private val onSingleClickCompleted: () -> Unit = {},
+    private val onSystemGestureConflict: (fingers: Int) -> Unit = {},
+    private val onReleaseExternalDrag: () -> Unit = {},
 ) {
     /**
      * Direct zero-allocation render hook for RawTouchpadView (bypasses Compose recomposition at 120Hz).
      */
     var onVisualFrame: ((count: Int, xs: FloatArray, ys: FloatArray, dragging: Boolean) -> Unit)? = null
+
+    /**
+     * Set to true when the user has engaged one-handed Drag Lock on the anti-conflict gesture bar.
+     */
+    var externalDragLocked: Boolean = false
+
+    /**
+     * Wall-clock ms of the last touchpad pointer movement (used by the gesture bar Drag chip to
+     * distinguish two-handed Hold-to-Drag from a quick one-handed Tap-to-Lock).
+     */
+    @Volatile
+    var lastPointerMoveWallMs: Long = 0L
+        private set
     data class Options(
         var sensitivity: Float = 1.0f,
         var scrollSpeed: Float = 1.0f,
@@ -195,6 +223,8 @@ class GestureEngine(
         var tapAndDrag: Boolean = true,
         var longPressDrag: Boolean = true,
         var longPressMs: Long = 420L,
+        var threeFingerMiddleClick: Boolean = true,
+        var threeFingerDrag: Boolean = false,
         var pinchToZoom: Boolean = true,
     )
 
@@ -208,6 +238,7 @@ class GestureEngine(
         DRAG,
         TWO_FINGER,
         THREE_FINGER,
+        FOUR_FINGER,
         FREEZE,
     }
 
@@ -216,6 +247,7 @@ class GestureEngine(
 
     private var state = State.IDLE
     private val points = LinkedHashMap<Int, Pt>()
+    private var maxFingersInGesture = 0
 
     // Single-finger tracking
     private var mainId = -1
@@ -259,10 +291,20 @@ class GestureEngine(
     private var pinchAccPermille = 0f
     private val velocitySamples = ArrayDeque<VelocitySample>()
 
-    // Three-finger tracking
+    // Three-finger tracking (tap -> middle click, drag or directional swipe)
     private var threeAnchorX = 0f
     private var threeAnchorY = 0f
+    private var threePrevX = 0f
+    private var threePrevY = 0f
+    private var threeStartSec = 0.0
+    private var threeTotalMoveDp = 0f
     private var threeFired = false
+    private var threeDragActive = false
+
+    // Four-finger tracking
+    private var fourAnchorX = 0f
+    private var fourAnchorY = 0f
+    private var fourFired = false
 
     // Inertia state (dp/sec)
     private var inertiaActive = false
@@ -292,10 +334,14 @@ class GestureEngine(
                 val rx = e.getX(idx)
                 val ry = e.getY(idx)
                 points[id] = Pt(rx / d, ry / d, rx, ry)
+                if (points.size > maxFingersInGesture) {
+                    maxFingersInGesture = points.size
+                }
                 lastMoveNanos = System.nanoTime()
                 onPointerDown(id)
             }
             MotionEvent.ACTION_MOVE -> {
+                lastPointerMoveWallMs = System.currentTimeMillis()
                 val count = e.pointerCount
                 var mainDx = 0f
                 var mainDy = 0f
@@ -347,8 +393,15 @@ class GestureEngine(
                 onPointerUp(id, released, cancelled = false)
             }
             MotionEvent.ACTION_CANCEL -> {
+                val cancelledFingers = max(maxFingersInGesture, points.size)
+                val wasMultiFinger = cancelledFingers >= 3 ||
+                    state == State.THREE_FINGER ||
+                    state == State.FOUR_FINGER
                 points.clear()
                 releaseAll()
+                if (wasMultiFinger) {
+                    onSystemGestureConflict(cancelledFingers.coerceAtLeast(3))
+                }
             }
         }
         emitVisualState()
@@ -362,10 +415,14 @@ class GestureEngine(
             Choreographer.getInstance().removeFrameCallback(frameCb)
             rafPosted = false
         }
-        if (state == State.DRAG) {
+        if (state == State.DRAG || (state == State.THREE_FINGER && threeDragActive)) {
             sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_UP, 0))
             onDragChanged(false)
         }
+        threeDragActive = false
+        threeFired = false
+        fourFired = false
+        maxFingersInGesture = 0
         if (state == State.TWO_FINGER) {
             if (twoPinchLocked) {
                 sendBinary(ProtocolV2.pinchFrame(ScrollPhase.Cancelled, 0))
@@ -393,7 +450,7 @@ class GestureEngine(
         }
 
         val count = points.size
-        if (count > 3) return
+        if (count > 4) return
 
         val now = nowSec()
         when (state) {
@@ -421,18 +478,20 @@ class GestureEngine(
             }
             State.PENDING, State.MOVE -> {
                 cancelLongPress()
-                if (count >= 2) {
-                    enterTwoFinger()
+                when {
+                    count >= 4 -> enterFourFinger()
+                    count >= 3 -> enterThreeFinger()
+                    count >= 2 -> enterTwoFinger()
                 }
             }
             State.TWO_FINGER -> {
                 if (count >= 3) {
-                    if (twoScrollStarted) {
-                        sendBinary(ProtocolV2.scrollFrame(ScrollPhase.Cancelled, 0f, 0f))
-                    } else if (twoPinchLocked) {
+                    if (twoPinchLocked) {
                         sendBinary(ProtocolV2.pinchFrame(ScrollPhase.Cancelled, 0))
+                    } else {
+                        sendBinary(ProtocolV2.scrollFrame(ScrollPhase.Cancelled, 0f, 0f))
                     }
-                    enterThreeFinger()
+                    if (count >= 4) enterFourFinger() else enterThreeFinger()
                 } else if (
                     count == 2 &&
                     !twoScrollStarted &&
@@ -440,6 +499,11 @@ class GestureEngine(
                     (twoIds.size < 2 || !points.containsKey(twoIds[0]) || !points.containsKey(twoIds[1]))
                 ) {
                     enterTwoFinger()
+                }
+            }
+            State.THREE_FINGER -> {
+                if (count >= 4 && !threeFired && !threeDragActive) {
+                    enterFourFinger()
                 }
             }
             else -> {}
@@ -483,7 +547,8 @@ class GestureEngine(
                 updateTwoFinger()
                 flushPendingTwoFinger()
             }
-            State.THREE_FINGER -> updateThreeFinger()
+            State.THREE_FINGER -> updateThreeFinger(dtSec)
+            State.FOUR_FINGER -> updateFourFinger()
             else -> {}
         }
     }
@@ -497,21 +562,32 @@ class GestureEngine(
                 val target = if (pointerId == mainId) released else (points[mainId] ?: released)
                 val moved = hypot((target.xDp - mainAnchorX).toDouble(), (target.yDp - mainAnchorY).toDouble()).toFloat()
                 if (!cancelled && options.tapToClick && dt <= TAP_MAX_SEC && moved <= DEAD_ZONE_DP) {
-                    val withinChain = (now - lastTapEndSec) <= MULTI_TAP_WINDOW_SEC &&
-                        hypot((target.xDp - lastTapX).toDouble(), (target.yDp - lastTapY).toDouble()) <= MULTI_TAP_RADIUS_DP
-                    tapStreak = if (withinChain) (tapStreak + 1).coerceAtMost(3) else 1
-                    lastTapEndSec = now
-                    lastTapX = target.xDp
-                    lastTapY = target.yDp
-                    // Send count=1 on first tap (zero delay!), count=2/3 handled natively by server clickState.
-                    sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_CLICK, 0))
-                    onHaptic(HapticCue.Tap)
-                    onSingleClickCompleted()
+                    if (externalDragLocked) {
+                        // Single tap while one-handed Drag Lock is active cleanly drops the drag without an extra click.
+                        onReleaseExternalDrag()
+                        tapStreak = 0
+                    } else {
+                        val withinChain = (now - lastTapEndSec) <= MULTI_TAP_WINDOW_SEC &&
+                            hypot((target.xDp - lastTapX).toDouble(), (target.yDp - lastTapY).toDouble()) <= MULTI_TAP_RADIUS_DP
+                        tapStreak = if (withinChain) (tapStreak + 1).coerceAtMost(3) else 1
+                        lastTapEndSec = now
+                        lastTapX = target.xDp
+                        lastTapY = target.yDp
+                        // Send count=1 on first tap (zero delay!), count=2/3 handled natively by server clickState.
+                        sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_CLICK, 0))
+                        onHaptic(HapticCue.Tap)
+                        onSingleClickCompleted()
+                    }
                 } else {
                     tapStreak = 0
                 }
                 tapDragCandidate = false
-                state = if (points.isEmpty()) State.IDLE else State.FREEZE
+                state = if (points.isEmpty()) {
+                    maxFingersInGesture = 0
+                    State.IDLE
+                } else {
+                    State.FREEZE
+                }
             }
             State.MOVE -> {
                 if (points.isEmpty()) {
@@ -569,10 +645,39 @@ class GestureEngine(
                     // Otherwise stay in TWO_FINGER briefly until second finger lifts so two-finger right-click feels effortless!
                 }
             }
-            State.THREE_FINGER, State.FREEZE -> {
+            State.THREE_FINGER -> {
+                if (threeDragActive) {
+                    // Release immediately on first finger lift to prevent centroid jump during staggered lift.
+                    threeDragActive = false
+                    onMoveStop()
+                    sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_UP, 0))
+                    onHaptic(HapticCue.DragEnd)
+                    onDragChanged(false)
+                    state = if (points.isEmpty()) State.IDLE else State.FREEZE
+                } else if (points.isEmpty()) {
+                    val wasMiddleTap = !cancelled &&
+                        options.threeFingerMiddleClick &&
+                        !threeFired &&
+                        (now - threeStartSec) <= THREE_TAP_MAX_SEC &&
+                        threeTotalMoveDp <= THREE_TAP_DEAD_ZONE_DP
+                    if (wasMiddleTap) {
+                        sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_MIDDLE, ProtocolV2.ACTION_CLICK, 1))
+                        onHaptic(HapticCue.MiddleClick)
+                        onGestureHud("中键点击")
+                        onSingleClickCompleted()
+                    }
+                    state = State.IDLE
+                } else if (threeFired) {
+                    state = State.FREEZE
+                }
+            }
+            State.FOUR_FINGER, State.FREEZE -> {
                 if (points.isEmpty()) state = State.IDLE
             }
             State.IDLE -> {}
+        }
+        if (points.isEmpty()) {
+            maxFingersInGesture = 0
         }
     }
 
@@ -669,31 +774,93 @@ class GestureEngine(
     }
 
     private fun enterThreeFinger() {
+        onMoveStop()
         state = State.THREE_FINGER
         threeFired = false
+        threeDragActive = false
+        threeTotalMoveDp = 0f
+        threeStartSec = nowSec()
         val list = points.values
         threeAnchorX = list.sumOf { it.xDp.toDouble() }.toFloat() / list.size
         threeAnchorY = list.sumOf { it.yDp.toDouble() }.toFloat() / list.size
+        threePrevX = threeAnchorX
+        threePrevY = threeAnchorY
     }
 
-    private fun updateThreeFinger() {
-        if (threeFired || points.isEmpty()) return
+    private fun updateThreeFinger(dtSec: Float) {
+        if (points.size != 3) return
+        val list = points.values
+        val cx = list.sumOf { it.xDp.toDouble() }.toFloat() / 3f
+        val cy = list.sumOf { it.yDp.toDouble() }.toFloat() / 3f
+        val stepDx = cx - threePrevX
+        val stepDy = cy - threePrevY
+        threePrevX = cx
+        threePrevY = cy
+        threeTotalMoveDp += hypot(stepDx.toDouble(), stepDy.toDouble()).toFloat()
+
+        if (options.threeFingerDrag) {
+            if (!threeDragActive) {
+                val distFromAnchor = hypot((cx - threeAnchorX).toDouble(), (cy - threeAnchorY).toDouble()).toFloat()
+                if (distFromAnchor >= THREE_DRAG_START_DP) {
+                    threeDragActive = true
+                    smoothedSpeedDpPerSec = 0f
+                    moveRemX = 0f
+                    moveRemY = 0f
+                    sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_DOWN, 0))
+                    onHaptic(HapticCue.DragStart)
+                    onDragChanged(true)
+                    onGestureHud("三指拖拽")
+                    emitMoveDelta((cx - threeAnchorX) * 0.5f, (cy - threeAnchorY) * 0.5f, dtSec)
+                }
+            } else {
+                emitMoveDelta(stepDx, stepDy, dtSec)
+            }
+            return
+        }
+
+        if (threeFired) return
+        val dx = cx - threeAnchorX
+        val dy = cy - threeAnchorY
+        val dir = GestureMath.classifySwipeDirection(dx, dy, THREE_FINGER_THRESH_DP) ?: return
+        threeFired = true
+        val label = when (dir) {
+            ProtocolV2.DIR_RIGHT -> "三指右滑"
+            ProtocolV2.DIR_LEFT -> "三指左滑"
+            ProtocolV2.DIR_UP -> "三指上滑"
+            else -> "三指下滑"
+        }
+        sendBinary(ProtocolV2.gestureFrame(3, dir))
+        onHaptic(HapticCue.ThreeFinger)
+        onGestureHud(label)
+    }
+
+    private fun enterFourFinger() {
+        onMoveStop()
+        state = State.FOUR_FINGER
+        fourFired = false
+        val list = points.values
+        fourAnchorX = list.sumOf { it.xDp.toDouble() }.toFloat() / list.size
+        fourAnchorY = list.sumOf { it.yDp.toDouble() }.toFloat() / list.size
+    }
+
+    private fun updateFourFinger() {
+        if (fourFired || points.size < 4) return
         val list = points.values
         val cx = list.sumOf { it.xDp.toDouble() }.toFloat() / list.size
         val cy = list.sumOf { it.yDp.toDouble() }.toFloat() / list.size
-        val dx = cx - threeAnchorX
-        val dy = cy - threeAnchorY
-        if (hypot(dx.toDouble(), dy.toDouble()) >= THREE_FINGER_THRESH_DP) {
-            threeFired = true
-            val (dir, label) = if (abs(dx) > abs(dy)) {
-                if (dx > 0f) ProtocolV2.DIR_RIGHT to "三指右滑" else ProtocolV2.DIR_LEFT to "三指左滑"
-            } else {
-                if (dy < 0f) ProtocolV2.DIR_UP to "三指上滑" else ProtocolV2.DIR_DOWN to "三指下滑"
-            }
-            sendBinary(ProtocolV2.gestureFrame(3, dir))
-            onHaptic(HapticCue.ThreeFinger)
-            onGestureHud(label)
+        val dx = cx - fourAnchorX
+        val dy = cy - fourAnchorY
+        val dir = GestureMath.classifySwipeDirection(dx, dy, FOUR_FINGER_THRESH_DP) ?: return
+        fourFired = true
+        val label = when (dir) {
+            ProtocolV2.DIR_RIGHT -> "四指右滑"
+            ProtocolV2.DIR_LEFT -> "四指左滑"
+            ProtocolV2.DIR_UP -> "四指上滑"
+            else -> "四指下滑"
         }
+        sendBinary(ProtocolV2.gestureFrame(4, dir))
+        onHaptic(HapticCue.ThreeFinger)
+        onGestureHud(label)
     }
 
     private fun scheduleLongPress() {
@@ -881,7 +1048,12 @@ class GestureEngine(
             visYs[n] = pt.rawY
             n++
         }
-        hook.invoke(n, visXs, visYs, state == State.DRAG)
+        hook.invoke(
+            n,
+            visXs,
+            visYs,
+            externalDragLocked || state == State.DRAG || (state == State.THREE_FINGER && threeDragActive),
+        )
     }
 
     companion object {
@@ -889,9 +1061,13 @@ class GestureEngine(
         private const val TAP_MAX_SEC = 0.21
         private const val TWO_TAP_MAX_SEC = 0.23
         private const val TWO_TAP_DEAD_ZONE_DP = 9f
+        private const val THREE_TAP_MAX_SEC = 0.26
+        private const val THREE_TAP_DEAD_ZONE_DP = 10f
+        private const val THREE_DRAG_START_DP = 7.5f
         private const val MULTI_TAP_WINDOW_SEC = 0.27
         private const val MULTI_TAP_RADIUS_DP = 18.0
-        private const val THREE_FINGER_THRESH_DP = 34.0
+        private const val THREE_FINGER_THRESH_DP = 34f
+        private const val FOUR_FINGER_THRESH_DP = 34f
         private const val SCROLL_BASE_GAIN = 1.65f
         private const val INERTIA_DECAY_60HZ = 0.942f
         private const val INERTIA_MIN_START_DP_PER_SEC = 85.0

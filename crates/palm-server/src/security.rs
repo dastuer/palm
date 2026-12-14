@@ -21,7 +21,8 @@ pub const ONE_TIME_TOKEN_TTL: Duration = Duration::from_secs(10 * 60);
 pub const PAIR_REQUEST_TTL: Duration = Duration::from_secs(60);
 pub const MAX_CODE_ATTEMPTS: u32 = 5;
 pub const RATE_LIMIT_EVENTS_PER_SEC: u32 = 1500;
-pub const MAX_FRAME_LEN: usize = 256 * 1024; // allows up to 128KB clipboard JSON + overhead
+pub const MAX_UNAUTH_FRAME_LEN: usize = 8 * 1024; // unauthenticated handshake/pairing cap
+pub const MAX_FRAME_LEN: usize = 4 * 1024 * 1024; // allows up to 2MB base64 image clipboard + JSON overhead
 pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 pub const PENDING_PAIR_TIMEOUT: Duration = Duration::from_secs(65);
 
@@ -319,7 +320,7 @@ pub fn sha256_hex(s: &str) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }

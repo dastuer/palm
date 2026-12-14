@@ -82,6 +82,49 @@ fn linux_clipboard_set(text: &str) -> anyhow::Result<()> {
     anyhow::bail!("clipboard tool not found (install wl-clipboard, xclip, or xsel)")
 }
 
+fn linux_clipboard_set_image(mime: &str, bytes: &[u8]) -> anyhow::Result<()> {
+    let canonical = crate::validate_image_payload(mime, bytes)?;
+    let mut candidates: Vec<(&str, Vec<&str>)> = Vec::new();
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        candidates.push(("wl-copy", vec!["--type", canonical]));
+    }
+    candidates.push(("xclip", vec!["-selection", "clipboard", "-t", canonical, "-i"]));
+    if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+        candidates.push(("wl-copy", vec!["--type", canonical]));
+    }
+
+    for (bin, args) in candidates {
+        let Ok(mut child) = Command::new(bin)
+            .args(&args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(bytes);
+        }
+        if let Ok(status) = child.wait() {
+            if status.success() {
+                return Ok(());
+            }
+        }
+    }
+    anyhow::bail!("image clipboard tool not found (install wl-clipboard or xclip)")
+}
+
+fn linux_open_url(url: &str) -> anyhow::Result<()> {
+    let safe = crate::validate_http_url(url)?;
+    Command::new("xdg-open")
+        .arg(&safe)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // X11 (XTEST via pure-Rust x11rb)
 // ---------------------------------------------------------------------------
@@ -99,6 +142,7 @@ mod x11 {
 
     use super::{
         PINCH_STEP_PERMILLE, SCROLL_PX_PER_STEP, linux_clipboard_get, linux_clipboard_set,
+        linux_clipboard_set_image, linux_open_url,
     };
     use crate::{InputBackend, Key};
 
@@ -537,6 +581,14 @@ mod x11 {
             linux_clipboard_set(text)
         }
 
+        fn clipboard_set_image(&mut self, mime: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            linux_clipboard_set_image(mime, bytes)
+        }
+
+        fn open_url(&self, url: &str) -> anyhow::Result<()> {
+            linux_open_url(url)
+        }
+
         fn trusted(&self) -> bool {
             true
         }
@@ -557,6 +609,7 @@ mod uinput {
 
     use super::{
         PINCH_STEP_PERMILLE, SCROLL_PX_PER_STEP, linux_clipboard_get, linux_clipboard_set,
+        linux_clipboard_set_image, linux_open_url,
     };
     use crate::{InputBackend, Key};
 
@@ -1152,6 +1205,14 @@ mod uinput {
 
         fn clipboard_set(&mut self, text: &str) -> anyhow::Result<()> {
             linux_clipboard_set(text)
+        }
+
+        fn clipboard_set_image(&mut self, mime: &str, bytes: &[u8]) -> anyhow::Result<()> {
+            linux_clipboard_set_image(mime, bytes)
+        }
+
+        fn open_url(&self, url: &str) -> anyhow::Result<()> {
+            linux_open_url(url)
         }
 
         fn trusted(&self) -> bool {

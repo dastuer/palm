@@ -174,11 +174,50 @@ object ProtocolV2 {
     fun media(action: String): JSONObject =
         JSONObject().put("type", "media").put("action", action)
 
-    fun clipboardSet(text: String): JSONObject =
-        JSONObject().put("type", "clipboard_set").put("text", text)
+    fun clipboardSet(text: String, paste: Boolean = false): JSONObject =
+        JSONObject().put("type", "clipboard_set").put("text", text).apply {
+            if (paste) put("paste", true)
+        }
+
+    fun clipboardSetImage(mime: String, dataB64: String, paste: Boolean = false): JSONObject =
+        JSONObject().apply {
+            put("type", "clipboard_set_image")
+            put("mime", mime)
+            put("data_b64", dataB64)
+            if (paste) put("paste", true)
+        }
 
     fun clipboardGet(): JSONObject =
         JSONObject().put("type", "clipboard_get")
+
+    fun openUrl(url: String): JSONObject =
+        JSONObject().put("type", "open_url").put("url", url)
+
+    fun fileAck(id: String, status: String): JSONObject =
+        JSONObject().put("type", "file_ack").put("id", id).put("status", status)
+
+    /**
+     * RFC 3986 UTF-8 percent-encoder for `X-Palm-Filename` HTTP header (matches Rust `percent_encode_utf8`).
+     */
+    fun percentEncodeFilename(name: String): String {
+        val bytes = name.toByteArray(Charsets.UTF_8)
+        val sb = StringBuilder(bytes.size * 2)
+        for (b in bytes) {
+            val v = b.toInt() and 0xFF
+            val isUnreserved = (v in 'A'.code..'Z'.code) ||
+                (v in 'a'.code..'z'.code) ||
+                (v in '0'.code..'9'.code) ||
+                v == '-'.code || v == '_'.code || v == '.'.code || v == '~'.code
+            if (isUnreserved) {
+                sb.append(v.toChar())
+            } else {
+                sb.append('%')
+                sb.append("0123456789ABCDEF"[v ushr 4])
+                sb.append("0123456789ABCDEF"[v and 0x0F])
+            }
+        }
+        return sb.toString()
+    }
 
     fun updatePrefs(
         naturalScroll: Boolean? = null,
@@ -186,6 +225,10 @@ object ProtocolV2 {
         g3Down: String? = null,
         g3Left: String? = null,
         g3Right: String? = null,
+        g4Up: String? = null,
+        g4Down: String? = null,
+        g4Left: String? = null,
+        g4Right: String? = null,
     ): JSONObject = JSONObject().apply {
         put("type", "update_prefs")
         naturalScroll?.let { put("natural_scroll", it) }
@@ -193,6 +236,10 @@ object ProtocolV2 {
         g3Down?.let { put("g3_down", it) }
         g3Left?.let { put("g3_left", it) }
         g3Right?.let { put("g3_right", it) }
+        g4Up?.let { put("g4_up", it) }
+        g4Down?.let { put("g4_down", it) }
+        g4Left?.let { put("g4_left", it) }
+        g4Right?.let { put("g4_right", it) }
     }
 
     fun ping(tsMs: Long, rttMs: Int? = null): JSONObject =
@@ -251,5 +298,39 @@ object PairUriParser {
             out[k] = v
         }
         return out
+    }
+}
+
+object ShareLinkExtractor {
+    // Stop at whitespace, unsafe delimiters, CJK symbols/punctuation, fullwidth punctuation, or curly quotes.
+    private val URL_REGEX = Regex(
+        """https?://[^\s<>"'{}|\\^`\[\]\u2018-\u201F\u3000-\u303F\uFF00-\uFFEF]+""",
+        RegexOption.IGNORE_CASE,
+    )
+    private const val TRAILING_PUNCT = ".,;:!?)]}>"
+
+    /**
+     * Extracts the first valid http/https URL from shared text (e.g. "【标题】 https://b23.tv/xxx 复制打开").
+     */
+    fun extractFirstHttpUrl(raw: String?): String? {
+        val text = raw?.trim().orEmpty()
+        if (text.isEmpty()) return null
+        val match = URL_REGEX.find(text)?.value ?: return null
+        var candidate = match
+        while (candidate.isNotEmpty() && candidate.last() in TRAILING_PUNCT) {
+            // Keep balanced closing parenthesis when URL itself contains '(' (e.g. Wikipedia links).
+            if (candidate.last() == ')' && candidate.count { it == '(' } >= candidate.count { it == ')' }) {
+                break
+            }
+            candidate = candidate.dropLast(1)
+        }
+        val lower = candidate.lowercase()
+        val afterScheme = when {
+            lower.startsWith("https://") -> candidate.substring(8)
+            lower.startsWith("http://") -> candidate.substring(7)
+            else -> return null
+        }
+        val host = afterScheme.substringBefore('/').substringBefore('?').substringBefore('#')
+        return if (host.isNotBlank() && !host.startsWith("-")) candidate else null
     }
 }

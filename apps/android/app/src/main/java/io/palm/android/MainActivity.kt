@@ -4,27 +4,40 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
+import android.util.Base64
+import android.view.KeyEvent
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import io.palm.android.core.ConnPhase
+import io.palm.android.core.FileTransferManager
 import io.palm.android.core.GestureEngine
 import io.palm.android.core.HapticCue
 import io.palm.android.core.MdnsDiscovery
@@ -32,27 +45,43 @@ import io.palm.android.core.PairUriParser
 import io.palm.android.core.PalmConnection
 import io.palm.android.core.PrefsStore
 import io.palm.android.core.ProtocolV2
+import io.palm.android.core.ShareLinkExtractor
 import io.palm.android.core.UpdateManager
 import io.palm.android.core.UpdateUiState
 import io.palm.android.ui.ConnectSheet
+import io.palm.android.ui.FileTransferSheet
+import io.palm.android.ui.HostPrefsPatch
+import io.palm.android.ui.PendingSharePayload
 import io.palm.android.ui.RemoteSheet
 import io.palm.android.ui.SettingsScreen
+import io.palm.android.ui.ShareTransferSheet
 import io.palm.android.ui.TouchpadScreen
 import io.palm.android.ui.UpdateDialog
 import io.palm.android.ui.theme.PalmTheme
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.ByteArrayOutputStream
+import kotlin.math.max
+import kotlin.math.roundToInt
 
 class MainActivity : ComponentActivity() {
 
     private lateinit var store: PrefsStore
     private lateinit var connection: PalmConnection
+    private lateinit var fileTransfer: FileTransferManager
     private lateinit var discovery: MdnsDiscovery
     private lateinit var engine: GestureEngine
     private lateinit var updateManager: UpdateManager
 
     private val isDraggingState = mutableStateOf(false)
+    private val dragLockedState = mutableStateOf(false)
     private val hudMessage = mutableStateOf<String?>(null)
+    private val systemConflictHint = mutableStateOf<String?>(null)
+    private val pendingShareState = mutableStateOf<PendingSharePayload?>(null)
     private var hudSeq = 0L
+    private var lastVolumeKeyMs = 0L
 
     private val scanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents?.trim() ?: return@registerForActivityResult
@@ -64,13 +93,22 @@ class MainActivity : ComponentActivity() {
         connection.connectWithTarget(target)
     }
 
+    private val pickFilesLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) {
+                performHaptic(HapticCue.Tap)
+                fileTransfer.uploadUris(uris)
+            }
+        }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         requestHighRefreshRate()
 
-        store = PrefsStore(this)
-        connection = PalmConnection(applicationContext, store)
+        store = PrefsStore.shared(applicationContext)
+        connection = PalmConnection.shared(applicationContext, store)
+        fileTransfer = FileTransferManager.shared(applicationContext, connection)
         updateManager = UpdateManager(applicationContext, store)
         discovery = MdnsDiscovery(this) { resolved ->
             // Automatically refresh saved host IP if Mac's DHCP address changed!
@@ -90,12 +128,18 @@ class MainActivity : ComponentActivity() {
                 }
             },
             onSingleClickCompleted = { connection.clearStickyModifiers() },
+            onSystemGestureConflict = {
+                if (!store.prefs.value.gestureConflictTipDismissed) {
+                    systemConflictHint.value = systemGestureHintForDevice()
+                }
+            },
+            onReleaseExternalDrag = { releaseDragLock() },
         ).apply {
             density = resources.displayMetrics.density
             applyPrefs(store.prefs.value)
         }
 
-        handleDeepLink(intent)
+        handleIncomingIntent(intent)
 
         if (connection.state.value.phase is ConnPhase.Idle) {
             connection.autoConnectLastHost()
@@ -105,13 +149,18 @@ class MainActivity : ComponentActivity() {
             val prefs by store.prefs.collectAsState()
             val hosts by store.hosts.collectAsState()
             val connState by connection.state.collectAsState()
+            val fileState by fileTransfer.uiState.collectAsState()
             val discovered by discovery.hosts.collectAsState()
             val scanning by discovery.scanning.collectAsState()
             val updateState by updateManager.state.collectAsState()
             val isDragging by isDraggingState
+            val dragLocked by dragLockedState
             val hud by hudMessage
+            val conflictHint by systemConflictHint
+            val pendingShare by pendingShareState
 
             var showConnect by remember { mutableStateOf(hosts.isEmpty() && connState.phase is ConnPhase.Idle) }
+            var showFileTransfer by remember { mutableStateOf(false) }
             var showRemote by remember { mutableStateOf(false) }
             var showSettings by remember { mutableStateOf(false) }
             var showUpdateDialog by remember { mutableStateOf(false) }
@@ -153,6 +202,25 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Optional immersive fullscreen mode to reduce accidental system edge gestures
+            LaunchedEffect(prefs.immersiveFullscreen, showSettings, imeOpen) {
+                val controller = WindowCompat.getInsetsController(window, window.decorView)
+                controller.systemBarsBehavior =
+                    WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                if (prefs.immersiveFullscreen && !showSettings && !imeOpen) {
+                    controller.hide(WindowInsetsCompat.Type.systemBars())
+                } else {
+                    controller.show(WindowInsetsCompat.Type.systemBars())
+                }
+            }
+
+            // Auto-release one-handed drag lock if disconnected or IME/switcher opens
+            LaunchedEffect(isConnected, imeOpen, connState.appSwitcherActive) {
+                if ((!isConnected || imeOpen || connState.appSwitcherActive) && dragLockedState.value) {
+                    releaseDragLock()
+                }
+            }
+
             // Run mDNS discovery whenever ConnectSheet is open or Idle (never restarts on RTT updates)
             LaunchedEffect(showConnect, isIdle) {
                 if (showConnect || isIdle) {
@@ -183,6 +251,28 @@ class MainActivity : ComponentActivity() {
                     showHud("已获取电脑剪贴板")
                 }
             }
+            LaunchedEffect(Unit) {
+                connection.actionAcks.collect { msg ->
+                    showHud(msg)
+                }
+            }
+            LaunchedEffect(Unit) {
+                fileTransfer.events.collect { msg ->
+                    showHud(msg)
+                }
+            }
+
+            // Show live numeric volume HUD when host reports new volume right after hardware volume key press.
+            LaunchedEffect(connState.media.volume, connState.media.muted) {
+                val now = System.currentTimeMillis()
+                if (now - lastVolumeKeyMs <= 1600L) {
+                    val v = connState.media.volume
+                    when {
+                        connState.media.muted -> showHud("电脑已静音")
+                        v != null -> showHud("电脑音量 $v%")
+                    }
+                }
+            }
 
             // Auto-clear ephemeral HUD message
             LaunchedEffect(hud) {
@@ -194,8 +284,9 @@ class MainActivity : ComponentActivity() {
             }
 
             PalmTheme(themeMode = prefs.themeMode) {
-                BackHandler(enabled = showSettings) { showSettings = false }
-                BackHandler(enabled = !showSettings && imeOpen) { imeOpen = false }
+                BackHandler(enabled = connState.appSwitcherActive) { connection.cancelAppSwitcher() }
+                BackHandler(enabled = !connState.appSwitcherActive && showSettings) { showSettings = false }
+                BackHandler(enabled = !connState.appSwitcherActive && !showSettings && imeOpen) { imeOpen = false }
 
                 if (showSettings) {
                     SettingsScreen(
@@ -204,9 +295,20 @@ class MainActivity : ComponentActivity() {
                         isConnected = connState.phase is ConnPhase.Connected,
                         updateState = updateState,
                         onUpdatePrefs = { store.updatePrefs(it) },
-                        onUpdateHostPrefs = { nat, u, d, l, r ->
-                            connection.updateHostPrefs(nat, u, d, l, r)
+                        onUpdateHostPrefs = { patch: HostPrefsPatch ->
+                            connection.updateHostPrefs(
+                                naturalScroll = patch.naturalScroll,
+                                g3Up = patch.g3Up,
+                                g3Down = patch.g3Down,
+                                g3Left = patch.g3Left,
+                                g3Right = patch.g3Right,
+                                g4Up = patch.g4Up,
+                                g4Down = patch.g4Down,
+                                g4Left = patch.g4Left,
+                                g4Right = patch.g4Right,
+                            )
                         },
+                        onOpenSystemGestureSettings = { openSystemGestureSettings() },
                         onCheckUpdates = {
                             updateManager.checkForUpdates(manual = true) {
                                 runOnUiThread { showUpdateDialog = true }
@@ -221,10 +323,24 @@ class MainActivity : ComponentActivity() {
                         prefs = prefs,
                         engine = engine,
                         isDragging = isDragging,
+                        dragLocked = dragLocked,
                         hudMessage = hud,
+                        systemConflictHint = conflictHint,
                         imeOpen = imeOpen,
                         hasUpdateBadge = hasUpdateBadge,
+                        pendingFileOfferCount = fileState.pendingOfferCount,
+                        bannerFileOffer = fileState.bannerOffer,
+                        activeFileTransfer = fileState.activeTransfer,
                         onOpenConnect = { showConnect = true },
+                        onOpenFileTransfer = {
+                            showFileTransfer = true
+                            fileTransfer.refreshOffers()
+                        },
+                        onDownloadBannerOffer = { offerId ->
+                            performHaptic(HapticCue.Tap)
+                            fileTransfer.downloadOffer(offerId)
+                        },
+                        onDismissBannerOffer = { fileTransfer.dismissBanner() },
                         onOpenRemote = { showRemote = true },
                         onOpenSettings = { showSettings = true },
                         onOpenIme = { imeOpen = true },
@@ -232,7 +348,9 @@ class MainActivity : ComponentActivity() {
                         onToggleLiveMode = { live -> store.updatePrefs { it.copy(imeLiveMode = live) } },
                         onTapModifier = { mod, lock -> connection.tapModifier(mod, lock) },
                         onClickBarButton = { btn, down ->
-                            if (down) performHaptic(HapticCue.Tap)
+                            if (down) {
+                                performHaptic(if (btn == ProtocolV2.BTN_MIDDLE) HapticCue.MiddleClick else HapticCue.Tap)
+                            }
                             connection.sendBinary(
                                 ProtocolV2.buttonFrame(
                                     btn,
@@ -242,15 +360,75 @@ class MainActivity : ComponentActivity() {
                             )
                             if (!down) connection.clearStickyModifiers()
                         },
+                        onDragHoldDown = {
+                            performHaptic(HapticCue.DragStart)
+                            isDraggingState.value = true
+                            connection.sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_DOWN, 0))
+                        },
+                        onDragHoldUp = {
+                            performHaptic(HapticCue.DragEnd)
+                            isDraggingState.value = false
+                            connection.sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_UP, 0))
+                            connection.clearStickyModifiers()
+                        },
+                        onDragLockToggle = { lock ->
+                            if (lock) {
+                                dragLockedState.value = true
+                                engine.externalDragLocked = true
+                                isDraggingState.value = false
+                                showHud("拖拽已锁定（滑动后轻点释放）")
+                            } else {
+                                releaseDragLock()
+                            }
+                        },
+                        onGestureBarSwipe = { dir ->
+                            val fingers = if (prefs.threeFingerDrag) 4 else 3
+                            connection.sendBinary(ProtocolV2.gestureFrame(fingers, dir))
+                            performHaptic(HapticCue.ThreeFinger)
+                            showHud(gestureActionHudLabel(connState.hostPrefs, fingers, dir))
+                        },
+                        onStartAppSwitcher = {
+                            performHaptic(HapticCue.ThreeFinger)
+                            connection.startAppSwitcher()
+                        },
+                        onEnableGestureBar = {
+                            store.updatePrefs { it.copy(showGestureBar = true) }
+                            showHud("已开启防冲突手势栏")
+                        },
+                        onOpenSystemGestureSettings = { openSystemGestureSettings() },
+                        onDismissSystemConflict = { forever ->
+                            systemConflictHint.value = null
+                            if (forever) {
+                                store.updatePrefs { it.copy(gestureConflictTipDismissed = true) }
+                            }
+                        },
                         onKeyTap = { connection.sendKeyTap(it) },
                         onSendText = { connection.sendText(it) },
                         onBackspace = { connection.sendBackspace(1) },
                         onPushClipboard = {
                             val text = readAndroidClipboard()
-                            connection.pushClipboard(text)
+                            connection.pushClipboard(text, paste = false)
                             if (text.isNotEmpty()) showHud("已发送剪贴板")
                         },
+                        onPushAndPasteClipboard = {
+                            val text = readAndroidClipboard()
+                            performHaptic(HapticCue.Tap)
+                            connection.pushClipboard(text, paste = true)
+                            if (text.isNotEmpty()) showHud("正在粘贴到电脑…")
+                        },
                         onPullClipboard = { connection.pullClipboard() },
+                        onStepAppSwitcher = { forward ->
+                            performHaptic(HapticCue.Tap)
+                            connection.stepAppSwitcher(forward)
+                        },
+                        onConfirmAppSwitcher = {
+                            performHaptic(HapticCue.Tap)
+                            connection.confirmAppSwitcher()
+                        },
+                        onCancelAppSwitcher = {
+                            performHaptic(HapticCue.Tap)
+                            connection.cancelAppSwitcher()
+                        },
                         onDismissOnboarding = { store.updatePrefs { it.copy(onboardingDismissed = true) } },
                     )
                 }
@@ -291,6 +469,10 @@ class MainActivity : ComponentActivity() {
                             performHaptic(HapticCue.Tap)
                             connection.sendCombo(it)
                         },
+                        onStartAppSwitcher = {
+                            performHaptic(HapticCue.ThreeFinger)
+                            connection.startAppSwitcher()
+                        },
                         onKeyTap = {
                             performHaptic(HapticCue.Tap)
                             connection.sendKeyTap(it)
@@ -301,11 +483,95 @@ class MainActivity : ComponentActivity() {
                         },
                         onPushClipboard = {
                             val text = readAndroidClipboard()
-                            connection.pushClipboard(text)
+                            connection.pushClipboard(text, paste = false)
                             if (text.isNotEmpty()) showHud("已发送剪贴板")
                         },
+                        onPushAndPasteClipboard = {
+                            val text = readAndroidClipboard()
+                            performHaptic(HapticCue.Tap)
+                            connection.pushClipboard(text, paste = true)
+                            if (text.isNotEmpty()) showHud("正在粘贴到电脑…")
+                        },
                         onPullClipboard = { connection.pullClipboard() },
+                        pendingFileCount = fileState.pendingOfferCount,
+                        onOpenFileTransfer = {
+                            showFileTransfer = true
+                            fileTransfer.refreshOffers()
+                        },
                         onDismiss = { showRemote = false },
+                    )
+                }
+
+                if (showFileTransfer) {
+                    FileTransferSheet(
+                        state = fileState,
+                        phase = connState.phase,
+                        hasFileToken = connState.fileToken != null,
+                        onPickFiles = {
+                            runCatching { pickFilesLauncher.launch(arrayOf("*/*")) }
+                                .onFailure { Toast.makeText(this@MainActivity, "无法打开文件选择器", Toast.LENGTH_SHORT).show() }
+                        },
+                        onPickMedia = {
+                            runCatching { pickFilesLauncher.launch(arrayOf("image/*", "video/*")) }
+                                .onFailure { Toast.makeText(this@MainActivity, "无法打开媒体选择器", Toast.LENGTH_SHORT).show() }
+                        },
+                        onRefresh = { fileTransfer.refreshOffers() },
+                        onCancelTransfer = { fileTransfer.cancelActiveTransfer() },
+                        onDownloadOffer = { offerId ->
+                            performHaptic(HapticCue.Tap)
+                            fileTransfer.downloadOffer(offerId)
+                        },
+                        onDismissOffer = { offerId -> fileTransfer.dismissOffer(offerId) },
+                        onOpenSavedFile = { uri, mime ->
+                            if (!FileTransferManager.openSavedFile(this@MainActivity, uri, mime)) {
+                                Toast.makeText(this@MainActivity, "未找到可打开此文件的应用", Toast.LENGTH_SHORT).show()
+                            }
+                        },
+                        onShareSavedFile = { uri, mime ->
+                            FileTransferManager.shareSavedFile(this@MainActivity, uri, mime)
+                        },
+                        onChooseComputer = {
+                            showFileTransfer = false
+                            showConnect = true
+                        },
+                        onDismiss = { showFileTransfer = false },
+                    )
+                }
+
+                val sharePayload = pendingShare
+                if (sharePayload != null) {
+                    ShareTransferSheet(
+                        payload = sharePayload,
+                        phase = connState.phase,
+                        clipboardEnabled = connState.clipboardEnabled,
+                        hostPaused = connState.hostPaused,
+                        hasFileToken = connState.fileToken != null,
+                        onOpenUrl = { url ->
+                            performHaptic(HapticCue.Tap)
+                            connection.openUrl(url)
+                        },
+                        onSendClipboardText = { text, paste ->
+                            performHaptic(HapticCue.Tap)
+                            connection.pushClipboard(text, paste = paste)
+                            if (!paste) showHud("已发送到电脑剪贴板")
+                        },
+                        onTypeText = { text ->
+                            performHaptic(HapticCue.Tap)
+                            connection.sendText(text)
+                            showHud("已发送到电脑光标处")
+                        },
+                        onSendImage = { mime, b64, paste ->
+                            performHaptic(HapticCue.Tap)
+                            connection.pushImageClipboard(mime, b64, paste = paste)
+                            showHud(if (paste) "正在发送并粘贴图片…" else "正在发送图片到剪贴板…")
+                        },
+                        onSendFiles = { uris ->
+                            performHaptic(HapticCue.Tap)
+                            fileTransfer.uploadUris(uris)
+                            showFileTransfer = true
+                        },
+                        onChooseComputer = { showConnect = true },
+                        onDismiss = { pendingShareState.value = null },
                     )
                 }
 
@@ -339,7 +605,39 @@ class MainActivity : ComponentActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        handleDeepLink(intent)
+        setIntent(intent)
+        handleIncomingIntent(intent)
+    }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if (shouldInterceptVolumeKey(keyCode)) {
+            val action = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) "vol_up" else "vol_down"
+            lastVolumeKeyMs = System.currentTimeMillis()
+            if ((event?.repeatCount ?: 0) == 0) {
+                performHaptic(HapticCue.Tap)
+            }
+            connection.sendMedia(action)
+            showHud(if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) "电脑音量 +" else "电脑音量 -")
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: KeyEvent?): Boolean {
+        if (shouldInterceptVolumeKey(keyCode)) {
+            return true
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
+    private fun shouldInterceptVolumeKey(keyCode: Int): Boolean {
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return false
+        }
+        if (!::store.isInitialized || !::connection.isInitialized) return false
+        if (!store.prefs.value.volumeKeysControlHost) return false
+        val st = connection.state.value
+        return st.phase is ConnPhase.Connected && !st.hostPaused
     }
 
     override fun onResume() {
@@ -349,8 +647,95 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
+        releaseDragLock()
         engine.releaseAll()
         connection.onBackground()
+    }
+
+    private fun releaseDragLock() {
+        val wasLocked = dragLockedState.value
+        dragLockedState.value = false
+        if (::engine.isInitialized) {
+            engine.externalDragLocked = false
+        }
+        if (wasLocked && ::connection.isInitialized) {
+            connection.sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_UP, 0))
+            connection.clearStickyModifiers()
+            performHaptic(HapticCue.DragEnd)
+            showHud("已释放拖拽")
+        }
+    }
+
+    private fun gestureActionHudLabel(
+        hp: io.palm.android.core.HostPrefsState,
+        fingers: Int,
+        dir: Byte,
+    ): String {
+        val action = if (fingers == 4) {
+            when (dir) {
+                ProtocolV2.DIR_UP -> hp.g4Up
+                ProtocolV2.DIR_DOWN -> hp.g4Down
+                ProtocolV2.DIR_LEFT -> hp.g4Left
+                else -> hp.g4Right
+            }
+        } else {
+            when (dir) {
+                ProtocolV2.DIR_UP -> hp.g3Up
+                ProtocolV2.DIR_DOWN -> hp.g3Down
+                ProtocolV2.DIR_LEFT -> hp.g3Left
+                else -> hp.g3Right
+            }
+        }
+        return when (action) {
+            "mission_control" -> "调度中心"
+            "app_expose" -> "应用窗口"
+            "space_left" -> "左侧桌面"
+            "space_right" -> "右侧桌面"
+            "show_desktop" -> "显示桌面"
+            "screenshot" -> "区域截屏"
+            "lock_screen" -> "锁定屏幕"
+            else -> "桌面手势"
+        }
+    }
+
+    private fun systemGestureHintForDevice(): String {
+        val brand = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
+        return when {
+            brand.contains("realme") || brand.contains("oppo") || brand.contains("oneplus") ->
+                "ColorOS / Realme UI 默认开启三指截屏与分屏。推荐直接使用下方「防冲突手势栏」，或在系统设置 → 其他设置/系统设置 → 截屏/分屏中关闭。"
+            brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco") ->
+                "MIUI / HyperOS 默认开启三指下滑截屏。推荐直接使用下方「防冲突手势栏」，或在系统设置 → 更多设置 → 快捷手势中关闭。"
+            brand.contains("vivo") || brand.contains("iqoo") ->
+                "OriginOS 默认开启三指截屏/分屏。推荐直接使用下方「防冲突手势栏」，或在系统设置 → 快捷与辅助 → 超级截屏中关闭。"
+            brand.contains("huawei") || brand.contains("honor") ->
+                "系统默认开启三指下滑截屏。推荐直接使用下方「防冲突手势栏」，或在系统设置 → 辅助功能 → 快捷启动及手势中关闭。"
+            else ->
+                "推荐直接使用下方单指「防冲突手势栏」（0 冲突），或在系统设置中关闭三指截屏/分屏。"
+        }
+    }
+
+    private fun openSystemGestureSettings() {
+        val candidates = listOf(
+            // ColorOS / Realme UI / OxygenOS screenshot & gesture settings
+            Intent().setClassName("com.oplus.screenshot", "com.oplus.screenshot.setting.ScreenShotSettingActivity"),
+            Intent().setClassName("com.coloros.screenshot", "com.coloros.screenshot.setting.ScreenShotSettingActivity"),
+            Intent().setClassName("com.oplus.gesture", "com.oplus.gesture.MotionActivity"),
+            Intent().setClassName("com.coloros.gesture", "com.coloros.gesture.MotionActivity"),
+            // MIUI / HyperOS shortcut gesture settings
+            Intent().setClassName("com.android.settings", "com.android.settings.SubSettings")
+                .putExtra(":settings:show_fragment", "com.android.settings.KeySettingsSelectFragment"),
+            // Universal Android Settings fallback
+            Intent(Settings.ACTION_SETTINGS),
+        )
+        for (candidate in candidates) {
+            candidate.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            val launched = runCatching {
+                startActivity(candidate)
+                true
+            }.getOrDefault(false)
+            if (launched) return
+        }
+        Toast.makeText(this, "请手动打开手机「系统设置」关闭三指截屏/分屏", Toast.LENGTH_SHORT).show()
     }
 
     override fun onDestroy() {
@@ -358,7 +743,8 @@ class MainActivity : ComponentActivity() {
         discovery.stop()
         engine.releaseAll()
         updateManager.destroy()
-        connection.destroy()
+        // Shared process-wide PalmConnection stays alive across Activity recreation/share intents
+        // so multiple tasks never fight over the same device_id.
     }
 
     private fun openExternalUrl(url: String) {
@@ -391,10 +777,185 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun handleDeepLink(intent: Intent?) {
-        val raw = intent?.data?.toString() ?: return
+    private fun ensureAutoConnectForShare() {
+        val phase = connection.state.value.phase
+        if (phase is ConnPhase.Idle || phase is ConnPhase.Offline) {
+            connection.autoConnectLastHost()
+        }
+    }
+
+    private fun handleIncomingIntent(intent: Intent?) {
+        if (intent == null) return
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val mime = intent.type.orEmpty()
+                val streamUri: Uri? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
+                } ?: intent.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+
+                if (streamUri != null) {
+                    ensureAutoConnectForShare()
+                    if (mime.startsWith("image/", ignoreCase = true)) {
+                        pendingShareState.value = PendingSharePayload.ImageLoading()
+                        loadSharedImage(streamUri)
+                    } else {
+                        val meta = FileTransferManager.queryFileMeta(this, streamUri)
+                        pendingShareState.value = PendingSharePayload.FilesReady(listOf(meta))
+                    }
+                    return
+                }
+
+                val rawText = intent.getStringExtra(Intent.EXTRA_TEXT)?.trim().orEmpty()
+                val subject = intent.getStringExtra(Intent.EXTRA_SUBJECT)?.trim()?.ifEmpty { null }
+                if (rawText.isNotEmpty()) {
+                    val extractedUrl = ShareLinkExtractor.extractFirstHttpUrl(rawText)
+                    pendingShareState.value = PendingSharePayload.TextOrLink(
+                        rawText = rawText,
+                        extractedUrl = extractedUrl,
+                        subject = subject,
+                    )
+                    ensureAutoConnectForShare()
+                }
+                return
+            }
+
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val uris: List<Uri> = buildList {
+                    val extraList = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                    } else {
+                        @Suppress("DEPRECATION")
+                        intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                    }
+                    if (!extraList.isNullOrEmpty()) {
+                        addAll(extraList)
+                    } else {
+                        val clip = intent.clipData
+                        if (clip != null) {
+                            for (i in 0 until clip.itemCount) {
+                                clip.getItemAt(i)?.uri?.let { add(it) }
+                            }
+                        }
+                    }
+                }.distinct()
+
+                if (uris.isNotEmpty()) {
+                    ensureAutoConnectForShare()
+                    val metas = uris.map { FileTransferManager.queryFileMeta(this, it) }
+                    pendingShareState.value = PendingSharePayload.FilesReady(metas)
+                }
+                return
+            }
+        }
+
+        val raw = intent.data?.toString() ?: return
         val target = PairUriParser.parse(raw) ?: return
         connection.connectWithTarget(target)
+    }
+
+    private fun loadSharedImage(uri: Uri) {
+        lifecycleScope.launch {
+            val (prepared, fallbackMeta) = withContext(Dispatchers.IO) {
+                val meta = FileTransferManager.queryFileMeta(this@MainActivity, uri)
+                val img = runCatching { decodeAndEncodeSharedImage(uri, meta) }.getOrNull()
+                Pair(img, meta)
+            }
+            if (prepared != null) {
+                pendingShareState.value = prepared
+            } else {
+                // Fallback to lossless file upload if bitmap decode fails (e.g. RAW/HEIC/large image).
+                pendingShareState.value = PendingSharePayload.FilesReady(listOf(fallbackMeta))
+            }
+        }
+    }
+
+    private fun decodeAndEncodeSharedImage(
+        uri: Uri,
+        meta: io.palm.android.core.SharedFileMeta,
+    ): PendingSharePayload.ImageReady? {
+        val maxEdge = 1920
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+
+        var sample = 1
+        while (bounds.outWidth / sample > maxEdge * 2 || bounds.outHeight / sample > maxEdge * 2) {
+            sample *= 2
+        }
+        val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
+        var bitmap = contentResolver.openInputStream(uri)?.use {
+            BitmapFactory.decodeStream(it, null, decodeOpts)
+        } ?: return null
+
+        // Respect EXIF orientation so portrait photos never paste sideways.
+        val rotationDeg = runCatching {
+            contentResolver.openInputStream(uri)?.use { stream ->
+                when (ExifInterface(stream).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                    else -> 0f
+                }
+            } ?: 0f
+        }.getOrDefault(0f)
+
+        if (rotationDeg != 0f) {
+            val matrix = Matrix().apply { postRotate(rotationDeg) }
+            val rotated = Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+            if (rotated !== bitmap) bitmap.recycle()
+            bitmap = rotated
+        }
+
+        val longest = max(bitmap.width, bitmap.height)
+        if (longest > maxEdge) {
+            val scale = maxEdge.toFloat() / longest.toFloat()
+            val scaled = Bitmap.createScaledBitmap(
+                bitmap,
+                (bitmap.width * scale).roundToInt().coerceAtLeast(1),
+                (bitmap.height * scale).roundToInt().coerceAtLeast(1),
+                true,
+            )
+            if (scaled !== bitmap) bitmap.recycle()
+            bitmap = scaled
+        }
+
+        // Prefer PNG for crisp screenshots when compact (<= 1.2 MB), else adaptive JPEG under 1.8 MB.
+        val pngOut = ByteArrayOutputStream()
+        bitmap.compress(Bitmap.CompressFormat.PNG, 100, pngOut)
+        val pngBytes = pngOut.toByteArray()
+
+        val (mime, finalBytes) = if (pngBytes.size <= 1_200_000) {
+            "image/png" to pngBytes
+        } else {
+            var chosen = ByteArray(0)
+            for (q in intArrayOf(88, 78, 66, 52)) {
+                val jpgOut = ByteArrayOutputStream()
+                bitmap.compress(Bitmap.CompressFormat.JPEG, q, jpgOut)
+                chosen = jpgOut.toByteArray()
+                if (chosen.size <= 1_800_000) break
+            }
+            "image/jpeg" to chosen
+        }
+        if (finalBytes.isEmpty() || finalBytes.size > 2_000_000) {
+            bitmap.recycle()
+            return null
+        }
+
+        val b64 = Base64.encodeToString(finalBytes, Base64.NO_WRAP)
+        return PendingSharePayload.ImageReady(
+            mime = mime,
+            dataB64 = b64,
+            width = bitmap.width,
+            height = bitmap.height,
+            byteSize = finalBytes.size,
+            preview = bitmap,
+            sourceUri = uri,
+            fileName = meta.name,
+            originalSize = meta.size,
+        )
     }
 
     private fun launchQrScanner() {
@@ -415,6 +976,8 @@ class MainActivity : ComponentActivity() {
         options.tapAndDrag = p.tapAndDrag
         options.longPressDrag = p.longPressDrag
         options.longPressMs = p.longPressMs.toLong()
+        options.threeFingerMiddleClick = p.threeFingerMiddleClick
+        options.threeFingerDrag = p.threeFingerDrag
         options.pinchToZoom = p.pinchToZoom
     }
 
@@ -447,6 +1010,7 @@ class MainActivity : ComponentActivity() {
         val effect = when (cue) {
             HapticCue.Tap -> VibrationEffect.createOneShot(10, 70)
             HapticCue.RightClick -> VibrationEffect.createOneShot(14, 110)
+            HapticCue.MiddleClick -> VibrationEffect.createOneShot(15, 130)
             HapticCue.DragStart -> VibrationEffect.createOneShot(20, 170)
             HapticCue.DragEnd -> VibrationEffect.createOneShot(10, 80)
             HapticCue.Pinch -> VibrationEffect.createOneShot(12, 95)

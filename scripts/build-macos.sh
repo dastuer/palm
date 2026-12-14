@@ -6,22 +6,22 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-echo "1/4 Building Rust palm-server (release)..."
+echo "1/5 Building Rust palm-server (release)..."
 cargo build --release -p palm-server
 
-echo "2/4 Building SwiftUI Palm MenuBar app (release)..."
+echo "2/5 Building SwiftUI Palm MenuBar app (release)..."
 (cd apps/macos && swift build -c release)
 
 APP="$ROOT/dist/Palm.app"
 rm -rf "$APP"
-mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" "$APP/Contents/PlugIns"
 
 cp "$ROOT/apps/macos/.build/release/Palm" "$APP/Contents/MacOS/Palm"
 cp "$ROOT/target/release/palm-server" "$APP/Contents/MacOS/palm-server"
 chmod +x "$APP/Contents/MacOS/Palm" "$APP/Contents/MacOS/palm-server"
 
 # Generate clean vector-rendered AppIcon.icns using Swift CoreGraphics + iconutil
-echo "3/4 Generating AppIcon.icns..."
+echo "3/5 Generating AppIcon.icns..."
 ICONSET="$ROOT/dist/AppIcon.iconset"
 rm -rf "$ICONSET"
 mkdir -p "$ICONSET"
@@ -121,8 +121,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key>                   <string>Palm</string>
   <key>CFBundleDisplayName</key>            <string>Palm</string>
   <key>CFBundleIdentifier</key>             <string>io.palm.macos</string>
-  <key>CFBundleVersion</key>                <string>6</string>
-  <key>CFBundleShortVersionString</key>     <string>2.1.2</string>
+  <key>CFBundleVersion</key>                <string>7</string>
+  <key>CFBundleShortVersionString</key>     <string>2.2.0</string>
   <key>CFBundleExecutable</key>             <string>Palm</string>
   <key>CFBundlePackageType</key>            <string>APPL</string>
   <key>CFBundleIconFile</key>               <string>AppIcon</string>
@@ -134,18 +134,111 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <array>
     <string>_palm._tcp</string>
   </array>
+  <key>CFBundleDocumentTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeName</key>
+      <string>发送到手机的文件</string>
+      <key>CFBundleTypeRole</key>
+      <string>Viewer</string>
+      <key>LSHandlerRank</key>
+      <string>Alternate</string>
+      <key>LSItemContentTypes</key>
+      <array>
+        <string>public.item</string>
+      </array>
+    </dict>
+  </array>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key>
+        <string>通过 Palm 发送到手机</string>
+      </dict>
+      <key>NSMessage</key>
+      <string>sendFilesToPhone</string>
+      <key>NSPortName</key>
+      <string>Palm</string>
+      <key>NSSendTypes</key>
+      <array>
+        <string>public.file-url</string>
+      </array>
+      <key>NSSendFileTypes</key>
+      <array>
+        <string>public.item</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST
 
-echo "4/4 Signing Palm.app..."
+echo "4/5 Building macOS Finder Share Extension (PalmShare.appex)..."
+ARCH="$(uname -m)"
+SHARE_EXT="$APP/Contents/PlugIns/PalmShare.appex"
+mkdir -p "$SHARE_EXT/Contents/MacOS" "$SHARE_EXT/Contents/Resources"
+cp "$APP/Contents/Resources/AppIcon.icns" "$SHARE_EXT/Contents/Resources/AppIcon.icns"
+
+swiftc -O \
+  -parse-as-library \
+  -application-extension \
+  -target "${ARCH}-apple-macos13.0" \
+  "$ROOT/apps/macos/ShareExtension/PalmShareViewController.swift" \
+  -o "$SHARE_EXT/Contents/MacOS/PalmShare" \
+  -Xlinker -e -Xlinker _NSExtensionMain \
+  -framework AppKit \
+  -framework Foundation \
+  -framework UniformTypeIdentifiers
+
+cat > "$SHARE_EXT/Contents/Info.plist" <<'EXTPLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>      <string>zh_CN</string>
+  <key>CFBundleDisplayName</key>            <string>发送到手机 (Palm)</string>
+  <key>CFBundleName</key>                   <string>PalmShare</string>
+  <key>CFBundleIdentifier</key>             <string>io.palm.macos.share</string>
+  <key>CFBundleVersion</key>                <string>7</string>
+  <key>CFBundleShortVersionString</key>     <string>2.2.0</string>
+  <key>CFBundleExecutable</key>             <string>PalmShare</string>
+  <key>CFBundlePackageType</key>            <string>XPC!</string>
+  <key>CFBundleIconFile</key>               <string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key>         <string>13.0</string>
+  <key>NSExtension</key>
+  <dict>
+    <key>NSExtensionPointIdentifier</key>   <string>com.apple.share-services</string>
+    <key>NSExtensionPrincipalClass</key>    <string>PalmShareViewController</string>
+    <key>NSExtensionAttributes</key>
+    <dict>
+      <key>NSExtensionActivationRule</key>
+      <dict>
+        <key>NSExtensionActivationSupportsFileWithMaxCount</key>
+        <integer>50</integer>
+        <key>NSExtensionActivationSupportsImageWithMaxCount</key>
+        <integer>50</integer>
+        <key>NSExtensionActivationSupportsMovieWithMaxCount</key>
+        <integer>50</integer>
+      </dict>
+    </dict>
+  </dict>
+</dict>
+</plist>
+EXTPLIST
+
+echo "5/5 Signing Palm.app & PalmShare.appex..."
+SHARE_ENTITLEMENTS="$ROOT/apps/macos/ShareExtension/PalmShare.entitlements"
 IDENTITY=$(security find-identity -v -p codesigning 2>/dev/null | grep -iE '"(Palm Dev|Apple Development:)' | head -1 | awk -F'"' '{print $2}' || true)
 if [[ -n "${IDENTITY:-}" ]]; then
   echo "  Using certificate: $IDENTITY"
+  codesign --force --options runtime --entitlements "$SHARE_ENTITLEMENTS" --sign "$IDENTITY" "$SHARE_EXT"
   codesign --force --options runtime --sign "$IDENTITY" "$APP/Contents/MacOS/palm-server"
   codesign --force --options runtime --sign "$IDENTITY" "$APP"
 else
   echo "  Using ad-hoc signing"
+  codesign --force --entitlements "$SHARE_ENTITLEMENTS" --sign - "$SHARE_EXT"
   codesign --force --sign - "$APP/Contents/MacOS/palm-server"
   codesign --force --sign - "$APP"
 fi

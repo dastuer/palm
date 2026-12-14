@@ -21,8 +21,8 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::hub::{Hub, UdpEvent};
 use crate::security::{
-    sanitize_name, PairDecision, HEARTBEAT_TIMEOUT, MAX_FRAME_LEN, PENDING_PAIR_TIMEOUT,
-    RATE_LIMIT_EVENTS_PER_SEC,
+    sanitize_name, PairDecision, HEARTBEAT_TIMEOUT, MAX_FRAME_LEN, MAX_UNAUTH_FRAME_LEN,
+    PENDING_PAIR_TIMEOUT, RATE_LIMIT_EVENTS_PER_SEC,
 };
 
 const PACER_TICK: Duration = Duration::from_millis(8); // 120Hz micro-smoother & blackout coasting tick
@@ -362,7 +362,8 @@ enum Stage {
 
 pub async fn ws_upgrade(ws: WebSocketUpgrade, State(hub): State<Arc<Hub>>) -> Response {
     let conn_id = hub.next_conn_id();
-    ws.on_upgrade(move |socket| run_session(socket, hub, conn_id))
+    ws.max_message_size(MAX_FRAME_LEN)
+        .on_upgrade(move |socket| run_session(socket, hub, conn_id))
 }
 
 async fn send_msg(tx: &mut (impl Sink<Message> + Unpin), msg: &ServerMessage) {
@@ -380,6 +381,7 @@ pub async fn run_session(socket: WebSocket, hub: Arc<Hub>, conn_id: u64) {
     let mut pacer = MovePacer::new();
     let mut host_status_rx = hub.host_status_tx.subscribe();
     let mut media_rx = hub.media_tx.subscribe();
+    let mut file_rx = hub.file_tx.subscribe();
     let mut watchdog = tokio::time::interval(Duration::from_secs(1));
     watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -532,6 +534,15 @@ pub async fn run_session(socket: WebSocket, hub: Arc<Hub>, conn_id: u64) {
                 }
             }
 
+            // 3c) Live FileOffer / FileRemoved push (authenticated Active sessions only).
+            file_ev = file_rx.recv() => {
+                if let Ok(msg) = file_ev {
+                    if matches!(stage, Stage::Active { .. }) {
+                        send_msg(&mut tx, &msg).await;
+                    }
+                }
+            }
+
             // 4) Incoming WebSocket message.
             incoming = rx.next() => {
                 let Some(incoming) = incoming else {
@@ -565,7 +576,12 @@ pub async fn run_session(socket: WebSocket, hub: Arc<Hub>, conn_id: u64) {
                         }
                     }
                     Ok(Message::Text(text)) => {
-                        if text.len() > MAX_FRAME_LEN {
+                        let max_len = if matches!(stage, Stage::Active { .. }) {
+                            MAX_FRAME_LEN
+                        } else {
+                            MAX_UNAUTH_FRAME_LEN
+                        };
+                        if text.len() > max_len {
                             break "frame too large".into();
                         }
                         if !rate.allow() {
@@ -692,6 +708,7 @@ async fn promote_to_active(
                     server_name,
                     udp_port,
                     udp_token,
+                    file_token: Some(claim.file_token),
                 },
             )
             .await;
@@ -996,6 +1013,10 @@ async fn handle_control(
             g3_down,
             g3_left,
             g3_right,
+            g4_up,
+            g4_down,
+            g4_left,
+            g4_right,
         } => {
             {
                 let mut cfg = hub.cfg.write().unwrap();
@@ -1013,6 +1034,18 @@ async fn handle_control(
                 }
                 if let Some(v) = g3_right {
                     cfg.prefs.g3_right = v;
+                }
+                if let Some(v) = g4_up {
+                    cfg.prefs.g4_up = v;
+                }
+                if let Some(v) = g4_down {
+                    cfg.prefs.g4_down = v;
+                }
+                if let Some(v) = g4_left {
+                    cfg.prefs.g4_left = v;
+                }
+                if let Some(v) = g4_right {
+                    cfg.prefs.g4_right = v;
                 }
                 if let Err(e) = cfg.save(&hub.cfg_path) {
                     tracing::warn!("save prefs failed: {e}");
@@ -1051,13 +1084,24 @@ async fn handle_control(
             None
         }
 
-        ClientMessage::ClipboardSet { text } => {
+        ClientMessage::ClipboardSet { text, paste } => {
             if !hub.cfg.read().unwrap().server.clipboard_enabled {
                 send_msg(
                     tx,
                     &ServerMessage::Error {
                         code: "clipboard_disabled".into(),
                         message: "电脑端已关闭剪贴板同步".into(),
+                    },
+                )
+                .await;
+                return None;
+            }
+            if paste && hub.paused.load(Ordering::Relaxed) {
+                send_msg(
+                    tx,
+                    &ServerMessage::Error {
+                        code: "paused".into(),
+                        message: "电脑端已暂停接收控制".into(),
                     },
                 )
                 .await;
@@ -1072,6 +1116,105 @@ async fn handle_control(
                     },
                 )
                 .await;
+                return None;
+            }
+            if paste {
+                tokio::time::sleep(Duration::from_millis(35)).await;
+                inject(hub, |b| b.paste(), untrusted_warned, tx).await;
+                send_msg(
+                    tx,
+                    &ServerMessage::ActionAck {
+                        action: "clipboard_paste".into(),
+                        message: "已粘贴到电脑".into(),
+                    },
+                )
+                .await;
+            }
+            None
+        }
+
+        ClientMessage::ClipboardSetImage {
+            mime,
+            data_b64,
+            paste,
+        } => {
+            if !hub.cfg.read().unwrap().server.clipboard_enabled {
+                send_msg(
+                    tx,
+                    &ServerMessage::Error {
+                        code: "clipboard_disabled".into(),
+                        message: "电脑端已关闭剪贴板同步".into(),
+                    },
+                )
+                .await;
+                return None;
+            }
+            if paste && hub.paused.load(Ordering::Relaxed) {
+                send_msg(
+                    tx,
+                    &ServerMessage::Error {
+                        code: "paused".into(),
+                        message: "电脑端已暂停接收控制".into(),
+                    },
+                )
+                .await;
+                return None;
+            }
+            let bytes = match palm_input::decode_base64_bounded(
+                &data_b64,
+                palm_input::MAX_IMAGE_CLIPBOARD_BYTES,
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    send_msg(
+                        tx,
+                        &ServerMessage::Error {
+                            code: "bad_image".into(),
+                            message: format!("图片解码失败: {e}"),
+                        },
+                    )
+                    .await;
+                    return None;
+                }
+            };
+            if let Err(e) = hub.backend.lock().await.clipboard_set_image(&mime, &bytes) {
+                send_msg(
+                    tx,
+                    &ServerMessage::Error {
+                        code: "clipboard_error".into(),
+                        message: e.to_string(),
+                    },
+                )
+                .await;
+                return None;
+            }
+            if paste {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                inject(hub, |b| b.paste(), untrusted_warned, tx).await;
+                send_msg(
+                    tx,
+                    &ServerMessage::ActionAck {
+                        action: "clipboard_image_paste".into(),
+                        message: "图片已粘贴到电脑".into(),
+                    },
+                )
+                .await;
+            } else {
+                send_msg(
+                    tx,
+                    &ServerMessage::ActionAck {
+                        action: "clipboard_image".into(),
+                        message: "图片已写入电脑剪贴板".into(),
+                    },
+                )
+                .await;
+            }
+            None
+        }
+
+        ClientMessage::FileAck { id, status } => {
+            if hub.files.mark_offer_status(&id, &status) {
+                hub.notify_admin();
             }
             None
         }
@@ -1084,6 +1227,43 @@ async fn handle_control(
                 &ServerMessage::Error {
                     code: "paused".into(),
                     message: "电脑端已暂停接收控制".into(),
+                },
+            )
+            .await;
+            None
+        }
+
+        ClientMessage::OpenUrl { url } => {
+            let safe = match palm_input::validate_http_url(&url) {
+                Ok(u) => u,
+                Err(e) => {
+                    send_msg(
+                        tx,
+                        &ServerMessage::Error {
+                            code: "bad_url".into(),
+                            message: format!("链接格式不受支持: {e}"),
+                        },
+                    )
+                    .await;
+                    return None;
+                }
+            };
+            if let Err(e) = hub.backend.lock().await.open_url(&safe) {
+                send_msg(
+                    tx,
+                    &ServerMessage::Error {
+                        code: "open_url_failed".into(),
+                        message: e.to_string(),
+                    },
+                )
+                .await;
+                return None;
+            }
+            send_msg(
+                tx,
+                &ServerMessage::ActionAck {
+                    action: "open_url".into(),
+                    message: "已在电脑浏览器打开链接".into(),
                 },
             )
             .await;
@@ -1270,16 +1450,23 @@ async fn handle_pointer(
             delta_permille,
         } => hub.backend.lock().await.pinch(phase, delta_permille),
         PointerEvent::Gesture { fingers, dir } => {
-            let action = if fingers == 3 {
+            let action = {
                 let prefs = &hub.cfg.read().unwrap().prefs;
-                match dir {
-                    GestureDir::Up => prefs.g3_up.clone(),
-                    GestureDir::Down => prefs.g3_down.clone(),
-                    GestureDir::Left => prefs.g3_left.clone(),
-                    GestureDir::Right => prefs.g3_right.clone(),
+                match fingers {
+                    3 => match dir {
+                        GestureDir::Up => prefs.g3_up.clone(),
+                        GestureDir::Down => prefs.g3_down.clone(),
+                        GestureDir::Left => prefs.g3_left.clone(),
+                        GestureDir::Right => prefs.g3_right.clone(),
+                    },
+                    4 => match dir {
+                        GestureDir::Up => prefs.g4_up.clone(),
+                        GestureDir::Down => prefs.g4_down.clone(),
+                        GestureDir::Left => prefs.g4_left.clone(),
+                        GestureDir::Right => prefs.g4_right.clone(),
+                    },
+                    _ => "none".into(),
                 }
-            } else {
-                "none".into()
             };
             hub.backend.lock().await.gesture(&action)
         }
