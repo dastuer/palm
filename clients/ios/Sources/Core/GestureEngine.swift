@@ -210,7 +210,6 @@ public final class GestureEngine {
         public var scrollSpeed: Float = 1.0
         public var acceleration: Bool = true
         public var tapToClick: Bool = true
-        public var tapAndDrag: Bool = true
         public var longPressDrag: Bool = true
         public var longPressMs: Int = 420
         public var threeFingerTapAction: ThreeFingerTapAction = .lookUp
@@ -221,7 +220,6 @@ public final class GestureEngine {
             scrollSpeed: Float = 1.0,
             acceleration: Bool = true,
             tapToClick: Bool = true,
-            tapAndDrag: Bool = true,
             longPressDrag: Bool = true,
             longPressMs: Int = 420,
             threeFingerTapAction: ThreeFingerTapAction = .lookUp,
@@ -231,7 +229,6 @@ public final class GestureEngine {
             self.scrollSpeed = scrollSpeed
             self.acceleration = acceleration
             self.tapToClick = tapToClick
-            self.tapAndDrag = tapAndDrag
             self.longPressDrag = longPressDrag
             self.longPressMs = longPressMs
             self.threeFingerTapAction = threeFingerTapAction
@@ -324,7 +321,6 @@ public final class GestureEngine {
     private var lastTapX: Float = 0
     private var lastTapY: Float = 0
     private var tapStreak: Int = 0
-    private var tapDragCandidate: Bool = false
 
     // Sub-pixel pending deltas & smoothed velocity (pt)
     private var moveRemX: Float = 0
@@ -553,7 +549,6 @@ public final class GestureEngine {
         scrollRemX = 0
         scrollRemY = 0
         pinchAccPermille = 0
-        tapDragCandidate = false
         state = .idle
         emitVisualState()
     }
@@ -615,11 +610,10 @@ public final class GestureEngine {
             let withinWindow =
                 (now - lastTapEndSec) <= Self.multiTapWindowSec &&
                 hypot(Double(pt.x - lastTapX), Double(pt.y - lastTapY)) <= Self.multiTapRadiusPt
-            tapDragCandidate = withinWindow && options.tapToClick && options.tapAndDrag
             if !withinWindow {
                 tapStreak = 0
             }
-            if options.longPressDrag && !tapDragCandidate {
+            if options.longPressDrag {
                 scheduleLongPress()
             }
 
@@ -627,7 +621,6 @@ public final class GestureEngine {
             cancelLongPress()
             if count >= 4 {
                 onMoveStop()
-                tapDragCandidate = false
                 state = .freeze
             } else if count == 3 {
                 enterThreeFinger()
@@ -687,16 +680,7 @@ public final class GestureEngine {
             if dist > Self.deadZonePt {
                 cancelLongPress()
                 smoothedSpeedPtPerSec = 0
-                if tapDragCandidate {
-                    tapDragCandidate = false
-                    state = .drag
-                    sendBinary(ProtocolV2.buttonFrame(btn: .left, action: .down, count: 0))
-                    onHaptic(.dragStart)
-                    onDragChanged(true)
-                    onGestureHud("拖拽中")
-                } else {
-                    state = .move
-                }
+                state = .move
                 // Breakout pickup: carry 50% of dead-zone breakout travel so strokes feel crisp.
                 let bx = (p.x - mainAnchorX) * 0.5
                 let by = (p.y - mainAnchorY) * 0.5
@@ -750,7 +734,6 @@ public final class GestureEngine {
             } else {
                 tapStreak = 0
             }
-            tapDragCandidate = false
             if points.isEmpty {
                 maxFingersInGesture = 0
                 state = .idle
@@ -893,7 +876,6 @@ public final class GestureEngine {
     private func enterTwoFinger() {
         onMoveStop()
         state = .twoFinger
-        tapDragCandidate = false
         smoothedSpeedPtPerSec = 0
         scrollAccX = 0
         scrollAccY = 0

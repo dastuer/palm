@@ -129,8 +129,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
   <key>CFBundleName</key>                   <string>Palm</string>
   <key>CFBundleDisplayName</key>            <string>Palm</string>
   <key>CFBundleIdentifier</key>             <string>io.palm.macos</string>
-  <key>CFBundleVersion</key>                <string>10</string>
-  <key>CFBundleShortVersionString</key>     <string>2.2.3</string>
+  <key>CFBundleVersion</key>                <string>11</string>
+  <key>CFBundleShortVersionString</key>     <string>2.3.0</string>
   <key>CFBundleExecutable</key>             <string>Palm</string>
   <key>CFBundlePackageType</key>            <string>APPL</string>
   <key>CFBundleIconFile</key>               <string>AppIcon</string>
@@ -209,8 +209,8 @@ cat > "$SHARE_EXT/Contents/Info.plist" <<'EXTPLIST'
   <key>CFBundleDisplayName</key>            <string>发送到手机 (Palm)</string>
   <key>CFBundleName</key>                   <string>PalmShare</string>
   <key>CFBundleIdentifier</key>             <string>io.palm.macos.share</string>
-  <key>CFBundleVersion</key>                <string>10</string>
-  <key>CFBundleShortVersionString</key>     <string>2.2.3</string>
+  <key>CFBundleVersion</key>                <string>11</string>
+  <key>CFBundleShortVersionString</key>     <string>2.3.0</string>
   <key>CFBundleExecutable</key>             <string>PalmShare</string>
   <key>CFBundlePackageType</key>            <string>XPC!</string>
   <key>CFBundleIconFile</key>               <string>AppIcon</string>

@@ -204,13 +204,6 @@ fun SettingsScreen(
                 )
                 SettingsDivider()
                 SwitchRow(
-                    title = "轻点两下拖移",
-                    subtitle = "快速轻点第二下并按住滑动即可拖拽（MacBook 同款）",
-                    checked = prefs.tapAndDrag,
-                    onChecked = { v -> onUpdatePrefs { it.copy(tapAndDrag = v) } },
-                )
-                SettingsDivider()
-                SwitchRow(
                     title = "长按拖拽",
                     subtitle = "单指按住片刻后拖动窗口或选区",
                     checked = prefs.longPressDrag,

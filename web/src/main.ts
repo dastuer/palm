@@ -441,7 +441,6 @@ const engine = new GestureEngine(
     scrollSpeed: settings.scrollSpeed,
     accelerated: settings.accelerated,
     tapToClick: settings.tapToClick,
-    tapAndDrag: settings.tapAndDrag,
     longPressDrag: settings.longPressDrag,
     longPressMs: settings.longPressMs,
     pinchToZoom: settings.pinchToZoom,
@@ -476,7 +475,6 @@ function updateSettings(patch: Partial<AppSettings>): void {
     scrollSpeed: settings.scrollSpeed,
     accelerated: settings.accelerated,
     tapToClick: settings.tapToClick,
-    tapAndDrag: settings.tapAndDrag,
     longPressDrag: settings.longPressDrag,
     longPressMs: settings.longPressMs,
     pinchToZoom: settings.pinchToZoom,
@@ -1506,7 +1504,6 @@ function renderSettingsSheet(): void {
   natEl.disabled = !connected;
 
   $<HTMLInputElement>("cfg-tap-click").checked = settings.tapToClick;
-  $<HTMLInputElement>("cfg-tap-drag").checked = settings.tapAndDrag;
   $<HTMLInputElement>("cfg-long-press").checked = settings.longPressDrag;
   $<HTMLElement>("row-long-press-ms").hidden = !settings.longPressDrag;
   $<HTMLInputElement>("cfg-long-press-ms").value = String(settings.longPressMs);
@@ -2075,9 +2072,6 @@ function initStaticBindings(): void {
   });
   $<HTMLInputElement>("cfg-tap-click").addEventListener("change", (e) => {
     updateSettings({ tapToClick: (e.target as HTMLInputElement).checked });
-  });
-  $<HTMLInputElement>("cfg-tap-drag").addEventListener("change", (e) => {
-    updateSettings({ tapAndDrag: (e.target as HTMLInputElement).checked });
   });
   $<HTMLInputElement>("cfg-long-press").addEventListener("change", (e) => {
     updateSettings({ longPressDrag: (e.target as HTMLInputElement).checked });

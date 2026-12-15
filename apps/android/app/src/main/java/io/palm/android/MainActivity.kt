@@ -1022,7 +1022,6 @@ class MainActivity : ComponentActivity() {
         options.scrollSpeed = p.scrollSpeed
         options.acceleration = p.acceleration
         options.tapToClick = p.tapToClick
-        options.tapAndDrag = p.tapAndDrag
         options.longPressDrag = p.longPressDrag
         options.longPressMs = p.longPressMs.toLong()
         options.threeFingerTapAction = p.threeFingerTapAction

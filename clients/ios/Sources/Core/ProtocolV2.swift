@@ -455,7 +455,7 @@ public enum ServerMessage: Equatable, Sendable {
 public enum ProtocolV2 {
     public static let version: UInt8 = 2
     public static let platform: String = "ios"
-    public static let appVersion: String = "2.2.3"
+    public static let appVersion: String = "2.3.0"
     public static let q4Scale: Float = 16.0
     public static let defaultPort: Int = 8787
 

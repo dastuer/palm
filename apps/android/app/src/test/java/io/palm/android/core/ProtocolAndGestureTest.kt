@@ -748,4 +748,44 @@ class ProtocolAndGestureTest {
         assertTrue(!h.switcherActive)
         assertEquals(listOf(3 to ProtocolV2.DIR_LEFT), h.gestureEvents())
     }
+
+    @Test
+    fun quickTapThenMoveMovesCursorWithoutDragAndLongPressStillDrags() {
+        val h = FakeGestureHarness()
+
+        // 1. Tap once -> left click
+        h.engine.handlePointerDown(1, 100f, 100f)
+        h.advanceMs(40)
+        h.engine.handlePointerUp(1, 100f, 100f)
+        assertEquals(listOf(Triple(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_CLICK, 0.toByte())), h.buttonEvents())
+
+        // 2. Quick second touch within double-tap window + move -> normal cursor move, no drag
+        h.advanceMs(80)
+        h.engine.handlePointerDown(2, 102f, 100f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(2), floatArrayOf(120f), floatArrayOf(100f))
+        h.advanceMs(16)
+        h.engine.handlePointerUp(2, 120f, 100f)
+        assertTrue(h.dragStates.isEmpty())
+        assertTrue(h.moves.isNotEmpty())
+        assertEquals(listOf(Triple(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_CLICK, 0.toByte())), h.buttonEvents())
+
+        // 3. Long-press drag still works normally
+        h.frames.clear()
+        h.moves.clear()
+        h.advanceMs(200)
+        h.engine.handlePointerDown(3, 80f, 80f)
+        h.advanceMs(430)
+        h.engine.handleBatchMove(intArrayOf(3), floatArrayOf(100f), floatArrayOf(90f))
+        h.advanceMs(16)
+        h.engine.handlePointerUp(3, 100f, 90f)
+        assertEquals(listOf(true, false), h.dragStates)
+        assertEquals(
+            listOf(
+                Triple(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_DOWN, 0.toByte()),
+                Triple(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_UP, 0.toByte()),
+            ),
+            h.buttonEvents(),
+        )
+    }
 }

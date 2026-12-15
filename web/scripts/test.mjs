@@ -303,18 +303,18 @@ test("double tap and triple tap increment tapStreak cleanly within window", () =
   }
 });
 
-test("tap-and-drag (double-tap hold + move) holds left button and releases on lift", () => {
+test("quick second touch + move within double-tap window moves cursor without dragging", () => {
   const h = createHarness();
   // First tap
   h.engine.pointerDown(1, 100, 100);
   h.advance(40);
   h.engine.pointerUp(1, 100, 100);
-  // Second tap within window, then move past DEAD_ZONE_DP
+  // Second touch within window, then move past DEAD_ZONE_DP -> normal move, no drag
   h.advance(80);
   h.engine.pointerDown(2, 102, 100);
   h.advance(16);
   h.engine.pointerMove(2, 115, 100);
-  assert.equal(h.engine.isDragging, true);
+  assert.equal(h.engine.isDragging, false);
   h.advance(16);
   h.engine.pointerMove(2, 130, 105);
   h.advance(16);
@@ -322,14 +322,10 @@ test("tap-and-drag (double-tap hold + move) holds left button and releases on li
   assert.equal(h.engine.isDragging, false);
 
   const btnFrames = h.frames.filter((f) => f[0] === FRAME.BUTTON).map((f) => Array.from(f));
-  assert.deepEqual(btnFrames, [
-    [FRAME.BUTTON, BTN.LEFT, BTN_ACTION.CLICK, 0],
-    [FRAME.BUTTON, BTN.LEFT, BTN_ACTION.DOWN, 0],
-    [FRAME.BUTTON, BTN.LEFT, BTN_ACTION.UP, 0],
-  ]);
+  assert.deepEqual(btnFrames, [[FRAME.BUTTON, BTN.LEFT, BTN_ACTION.CLICK, 0]]);
   const moveFrames = h.frames.filter((f) => f[0] === FRAME.MOVE);
   assert.ok(moveFrames.length >= 2);
-  assert.deepEqual(h.drags, [true, false]);
+  assert.deepEqual(h.drags, []);
 });
 
 test("long-press drag starts after longPressMs and releases on lift", () => {

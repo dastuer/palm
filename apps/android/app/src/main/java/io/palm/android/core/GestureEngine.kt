@@ -183,7 +183,7 @@ enum class HapticCue {
  * - Strict nanosecond-to-second frame delta math (zero Choreographer ns/ms bug)
  * - Zero movement emitted during dead-zone PENDING phase (eliminates click drift)
  * - Full sub-pixel Q4 accumulators across Move, Scroll, Pinch, and Inertia
- * - Zero-latency single click + native multi-click (2x/3x) + MacBook Tap-and-Drag
+ * - Zero-latency single click + native multi-click (2x/3x)
  * - Two-finger scroll with real ScrollPhase + dominant-axis bias + instant touch-down inertia cancel
  */
 class GestureEngine(
@@ -221,7 +221,6 @@ class GestureEngine(
         var scrollSpeed: Float = 1.0f,
         var acceleration: Boolean = true,
         var tapToClick: Boolean = true,
-        var tapAndDrag: Boolean = true,
         var longPressDrag: Boolean = true,
         var longPressMs: Long = 420L,
         var threeFingerTapAction: ThreeFingerTapAction = ThreeFingerTapAction.LOOK_UP,
@@ -258,7 +257,6 @@ class GestureEngine(
     private var lastTapX = 0f
     private var lastTapY = 0f
     private var tapStreak = 0
-    private var tapDragCandidate = false
 
     // Sub-pixel pending deltas & smoothed velocity (dp)
     private var moveRemX = 0f
@@ -494,7 +492,6 @@ class GestureEngine(
         scrollAccX = 0f
         scrollAccY = 0f
         pinchAccPermille = 0f
-        tapDragCandidate = false
         state = State.IDLE
         emitVisualState()
     }
@@ -541,14 +538,13 @@ class GestureEngine(
                 moveRemY = 0f
                 smoothedSpeedDpPerSec = 0f
 
-                // Detect double-tap window for both double-click and MacBook-style Tap-and-Drag.
+                // Track double-tap window for multi-click streak reset.
                 val withinWindow = (now - lastTapEndSec) <= MULTI_TAP_WINDOW_SEC &&
                     hypot((pt.xDp - lastTapX).toDouble(), (pt.yDp - lastTapY).toDouble()) <= MULTI_TAP_RADIUS_DP
-                tapDragCandidate = withinWindow && options.tapToClick && options.tapAndDrag
                 if (!withinWindow) {
                     tapStreak = 0
                 }
-                if (options.longPressDrag && !tapDragCandidate) {
+                if (options.longPressDrag) {
                     scheduleLongPress()
                 }
             }
@@ -557,7 +553,6 @@ class GestureEngine(
                 when {
                     count >= 4 -> {
                         onMoveStop()
-                        tapDragCandidate = false
                         state = State.FREEZE
                     }
                     count == 3 -> enterThreeFinger()
@@ -615,17 +610,7 @@ class GestureEngine(
                 if (dist > DEAD_ZONE_DP) {
                     cancelLongPress()
                     smoothedSpeedDpPerSec = 0f
-                    if (tapDragCandidate) {
-                        // Second tap moved instead of lifting -> instant MacBook Tap-and-Drag!
-                        tapDragCandidate = false
-                        state = State.DRAG
-                        sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_DOWN, 0))
-                        onHaptic(HapticCue.DragStart)
-                        onDragChanged(true)
-                        onGestureHud("拖拽中")
-                    } else {
-                        state = State.MOVE
-                    }
+                    state = State.MOVE
                     // Instantaneous breakout pickup: carry 50% of breakout travel so strokes feel snappy.
                     val bx = (p.xDp - mainAnchorX) * 0.5f
                     val by = (p.yDp - mainAnchorY) * 0.5f
@@ -672,7 +657,6 @@ class GestureEngine(
                 } else {
                     tapStreak = 0
                 }
-                tapDragCandidate = false
                 state = if (points.isEmpty()) {
                     maxFingersInGesture = 0
                     State.IDLE
@@ -808,7 +792,6 @@ class GestureEngine(
     private fun enterTwoFinger() {
         onMoveStop()
         state = State.TWO_FINGER
-        tapDragCandidate = false
         smoothedSpeedDpPerSec = 0f
         scrollAccX = 0f
         scrollAccY = 0f

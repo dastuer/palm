@@ -33,7 +33,6 @@ export interface GestureOptions {
   scrollSpeed: number;
   accelerated: boolean;
   tapToClick: boolean;
-  tapAndDrag: boolean;
   longPressDrag: boolean;
   longPressMs: number;
   pinchToZoom: boolean;
@@ -272,7 +271,6 @@ export class GestureEngine {
     scrollSpeed: 1.0,
     accelerated: true,
     tapToClick: true,
-    tapAndDrag: true,
     longPressDrag: true,
     longPressMs: 420,
     pinchToZoom: true,
@@ -298,7 +296,6 @@ export class GestureEngine {
   private lastTapX = 0;
   private lastTapY = 0;
   private tapStreak = 0;
-  private tapDragCandidate = false;
   private longPressTimerId: number | null = null;
 
   // Sub-pixel move accumulators & smoothed velocity
@@ -490,7 +487,6 @@ export class GestureEngine {
     this.scrollRemX = 0;
     this.scrollRemY = 0;
     this.pinchAccPermille = 0;
-    this.tapDragCandidate = false;
     this.state = "idle";
     this.emitVisual();
   }
@@ -584,11 +580,10 @@ export class GestureEngine {
         const withinWindow =
           now - this.lastTapEndSec <= MULTI_TAP_WINDOW_SEC &&
           Math.hypot(pt.x - this.lastTapX, pt.y - this.lastTapY) <= MULTI_TAP_RADIUS_DP;
-        this.tapDragCandidate = withinWindow && this.options.tapToClick && this.options.tapAndDrag;
         if (!withinWindow) {
           this.tapStreak = 0;
         }
-        if (this.options.longPressDrag && !this.tapDragCandidate) {
+        if (this.options.longPressDrag) {
           this.scheduleLongPress();
         }
         break;
@@ -598,7 +593,6 @@ export class GestureEngine {
       case "move": {
         this.cancelLongPress();
         if (count >= 4) {
-          this.tapDragCandidate = false;
           this.state = "freeze";
         } else if (count === 3) {
           this.enterThreeFinger();
@@ -670,16 +664,7 @@ export class GestureEngine {
         if (dist > DEAD_ZONE_DP) {
           this.cancelLongPress();
           this.smoothedSpeed = 0;
-          if (this.tapDragCandidate) {
-            this.tapDragCandidate = false;
-            this.state = "drag";
-            this.cb.sendBinary(buttonFrame(BTN.LEFT, BTN_ACTION.DOWN, 0));
-            this.cb.onHaptic?.("drag_start");
-            this.cb.onDragChanged?.(true);
-            this.cb.onGestureHud?.("拖拽中");
-          } else {
-            this.state = "move";
-          }
+          this.state = "move";
           const bx = (p.x - this.mainAnchorX) * 0.5;
           const by = (p.y - this.mainAnchorY) * 0.5;
           const initDx = hasMainDelta && Math.abs(dxDp) > Math.abs(bx) ? dxDp : bx;
@@ -744,7 +729,6 @@ export class GestureEngine {
         } else {
           this.tapStreak = 0;
         }
-        this.tapDragCandidate = false;
         this.state = this.points.size === 0 ? "idle" : "freeze";
         break;
       }
@@ -903,7 +887,6 @@ export class GestureEngine {
 
   private enterTwoFinger(): void {
     this.state = "two_finger";
-    this.tapDragCandidate = false;
     this.smoothedSpeed = 0;
     this.scrollAccX = 0;
     this.scrollAccY = 0;

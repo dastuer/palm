@@ -89,7 +89,7 @@ final class PalmCoreTests: XCTestCase {
         XCTAssertEqual(helloObj["type"] as? String, "hello")
         XCTAssertEqual(helloObj["protocol"] as? Int, 2)
         XCTAssertEqual(helloObj["platform"] as? String, "ios")
-        XCTAssertEqual(helloObj["app_version"] as? String, "2.2.3")
+        XCTAssertEqual(helloObj["app_version"] as? String, "2.3.0")
 
         let ping = ProtocolV2.pingJSON(ts: 1_700_000_000_123, rttMs: 7)
         let pingObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ping.utf8)) as? [String: Any])
@@ -177,7 +177,7 @@ final class PalmCoreTests: XCTestCase {
         XCTAssertEqual(hex(frames[0]), "03000200")
     }
 
-    func testTapAndDrag() {
+    func testQuickTapThenMoveDoesNotTriggerDrag() {
         var now = 20.0
         var frames: [Data] = []
         var dragStates: [Bool] = []
@@ -195,20 +195,21 @@ final class PalmCoreTests: XCTestCase {
         engine.handleTouchUp(id: 1, x: 50, y: 50)
         XCTAssertEqual(frames.map(hex), ["03000200"])
 
-        // Second tap + move beyond dead-zone -> Drag DOWN + Move
+        // Second tap within double-tap window + move beyond dead-zone -> normal cursor move, no drag
         now += 0.10
         engine.handleTouchDown(id: 2, x: 52, y: 50)
         now += 0.02
         engine.handleTouchesMoved([(id: 2, x: 64, y: 50)], timestampSec: now)
-        XCTAssertTrue(engine.isDragging)
-        XCTAssertEqual(dragStates, [true])
-        XCTAssertEqual(hex(frames[1]), "03000100")
+        XCTAssertFalse(engine.isDragging)
+        XCTAssertTrue(dragStates.isEmpty)
+        XCTAssertEqual(frames.count, 2)
+        XCTAssertEqual(frames[1][0], ProtocolV2.frameMove)
 
         now += 0.02
         engine.handleTouchUp(id: 2, x: 64, y: 50)
         XCTAssertFalse(engine.isDragging)
-        XCTAssertEqual(dragStates, [true, false])
-        XCTAssertEqual(hex(frames.last!), "03000000")
+        XCTAssertTrue(dragStates.isEmpty)
+        XCTAssertEqual(frames.filter { $0[0] == ProtocolV2.frameButton }.map(hex), ["03000200"])
     }
 
     func testTwoFingerScrollInertiaAndImmediateCancel() {

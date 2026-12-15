@@ -127,7 +127,6 @@ public struct AppPrefs: Equatable, Sendable {
     public var accelerated: Bool = true
     public var scrollSpeed: Float = 1.0
     public var tapToClick: Bool = true
-    public var tapAndDrag: Bool = true
     public var longPressDrag: Bool = true
     public var longPressMs: Int = 420
     public var pinchToZoom: Bool = true
@@ -149,7 +148,6 @@ public struct AppPrefs: Equatable, Sendable {
             scrollSpeed: scrollSpeed,
             acceleration: accelerated,
             tapToClick: tapToClick,
-            tapAndDrag: tapAndDrag,
             longPressDrag: longPressDrag,
             longPressMs: longPressMs,
             threeFingerTapAction: threeFingerTap,
@@ -249,7 +247,6 @@ public final class PrefsStore: ObservableObject {
         static let accelerated = prefix + "accelerated"
         static let scrollSpeed = prefix + "scroll_speed"
         static let tapToClick = prefix + "tap_to_click"
-        static let tapAndDrag = prefix + "tap_and_drag"
         static let longPressDrag = prefix + "long_press_drag"
         static let longPressMs = prefix + "long_press_ms"
         static let pinchToZoom = prefix + "pinch_to_zoom"
@@ -364,7 +361,6 @@ public final class PrefsStore: ObservableObject {
         defaults.set(p.accelerated, forKey: Key.accelerated)
         defaults.set(p.scrollSpeed, forKey: Key.scrollSpeed)
         defaults.set(p.tapToClick, forKey: Key.tapToClick)
-        defaults.set(p.tapAndDrag, forKey: Key.tapAndDrag)
         defaults.set(p.longPressDrag, forKey: Key.longPressDrag)
         defaults.set(p.longPressMs, forKey: Key.longPressMs)
         defaults.set(p.pinchToZoom, forKey: Key.pinchToZoom)
@@ -385,7 +381,6 @@ public final class PrefsStore: ObservableObject {
         if d.object(forKey: Key.accelerated) != nil { p.accelerated = d.bool(forKey: Key.accelerated) }
         if d.object(forKey: Key.scrollSpeed) != nil { p.scrollSpeed = d.float(forKey: Key.scrollSpeed) }
         if d.object(forKey: Key.tapToClick) != nil { p.tapToClick = d.bool(forKey: Key.tapToClick) }
-        if d.object(forKey: Key.tapAndDrag) != nil { p.tapAndDrag = d.bool(forKey: Key.tapAndDrag) }
         if d.object(forKey: Key.longPressDrag) != nil { p.longPressDrag = d.bool(forKey: Key.longPressDrag) }
         if d.object(forKey: Key.longPressMs) != nil {
             p.longPressMs = min(max(d.integer(forKey: Key.longPressMs), 250), 750)

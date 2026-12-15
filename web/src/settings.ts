@@ -78,7 +78,6 @@ export interface AppSettings {
   accelerated: boolean;
   scrollSpeed: number;
   tapToClick: boolean;
-  tapAndDrag: boolean;
   longPressDrag: boolean;
   longPressMs: number;
   pinchToZoom: boolean;
@@ -97,7 +96,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   accelerated: true,
   scrollSpeed: 1.0,
   tapToClick: true,
-  tapAndDrag: true,
   longPressDrag: true,
   longPressMs: 420,
   pinchToZoom: true,
@@ -163,7 +161,6 @@ export function loadSettings(): AppSettings {
       accelerated: typeof p.accelerated === "boolean" ? p.accelerated : DEFAULT_SETTINGS.accelerated,
       scrollSpeed: clampNum(p.scrollSpeed, 0.3, 3.0, DEFAULT_SETTINGS.scrollSpeed),
       tapToClick: typeof p.tapToClick === "boolean" ? p.tapToClick : DEFAULT_SETTINGS.tapToClick,
-      tapAndDrag: typeof p.tapAndDrag === "boolean" ? p.tapAndDrag : DEFAULT_SETTINGS.tapAndDrag,
       longPressDrag:
         typeof p.longPressDrag === "boolean" ? p.longPressDrag : DEFAULT_SETTINGS.longPressDrag,
       longPressMs: Math.round(clampNum(p.longPressMs, 250, 750, DEFAULT_SETTINGS.longPressMs)),

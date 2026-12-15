@@ -2,7 +2,7 @@
 // Matches `spec/protocol-v2.md` and `crates/palm-protocol/src/lib.rs`.
 
 export const PROTOCOL_VERSION = 2 as const;
-export const APP_VERSION = "2.2.3" as const;
+export const APP_VERSION = "2.3.0" as const;
 export const Q4_SCALE = 16;
 
 export const FRAME = {

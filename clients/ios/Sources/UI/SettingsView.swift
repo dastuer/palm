@@ -94,17 +94,6 @@ struct SettingsView: View {
                         cardDivider
 
                         toggleRow(
-                            title: "轻点两下拖移",
-                            subtitle: "快速轻点第二下并按住滑动即可拖拽（MacBook 同款）",
-                            isOn: Binding(
-                                get: { prefs.tapAndDrag },
-                                set: { v in prefsStore.updatePrefs { $0.tapAndDrag = v } }
-                            )
-                        )
-
-                        cardDivider
-
-                        toggleRow(
                             title: "长按拖拽",
                             subtitle: "单指按住片刻后拖动窗口或选区",
                             isOn: Binding(

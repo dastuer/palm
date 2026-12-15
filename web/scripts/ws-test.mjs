@@ -77,7 +77,7 @@ async function main() {
     device_id: "palm-web-ws-test",
     device_name: "Web WS Test",
     platform: "web",
-    app_version: "2.2.3",
+    app_version: "2.3.0",
   });
   const welcome = await c1.next((v) => v.type === "welcome", 3000, "welcome");
   ok("welcome protocol=2", welcome.protocol === 2 && typeof welcome.server_id === "string");
@@ -106,7 +106,7 @@ async function main() {
       device_id: "palm-web-ws-test",
       device_name: "Web WS Test",
       platform: "web",
-      app_version: "2.2.3",
+      app_version: "2.3.0",
     });
     await c2.next((v) => v.type === "welcome", 3000, "welcome");
     c2.send({ type: "pair_token", token: pairToken });
@@ -139,7 +139,7 @@ async function main() {
         device_id: "palm-web-ws-test",
         device_name: "Web WS Test",
         platform: "web",
-        app_version: "2.2.3",
+        app_version: "2.3.0",
       });
       await c3.next((v) => v.type === "welcome", 3000, "welcome");
       c3.send({ type: "pair_cred", cred: pok.cred });
@@ -157,7 +157,7 @@ async function main() {
       device_id: "palm-web-ws-test",
       device_name: "Web WS Test",
       platform: "web",
-      app_version: "2.2.3",
+      app_version: "2.3.0",
     });
     await c2.next((v) => v.type === "welcome", 3000, "welcome");
     c2.send({ type: "pair_request" });

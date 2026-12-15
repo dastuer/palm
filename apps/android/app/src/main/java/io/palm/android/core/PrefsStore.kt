@@ -56,7 +56,6 @@ data class AppPrefs(
     val scrollSpeed: Float = 1.0f,
     val acceleration: Boolean = true,
     val tapToClick: Boolean = true,
-    val tapAndDrag: Boolean = true,
     val longPressDrag: Boolean = true,
     val longPressMs: Int = 420,
     val threeFingerTapAction: ThreeFingerTapAction = ThreeFingerTapAction.LOOK_UP,
@@ -106,7 +105,6 @@ class PrefsStore(context: Context) {
             .putFloat("scroll_speed", next.scrollSpeed)
             .putBoolean("accel", next.acceleration)
             .putBoolean("tap_click", next.tapToClick)
-            .putBoolean("tap_drag", next.tapAndDrag)
             .putBoolean("lp_drag", next.longPressDrag)
             .putInt("lp_ms", next.longPressMs)
             .putString("three_tap_action", next.threeFingerTapAction.id)
@@ -174,7 +172,6 @@ class PrefsStore(context: Context) {
         scrollSpeed = sp.getFloat("scroll_speed", 1.0f),
         acceleration = sp.getBoolean("accel", true),
         tapToClick = sp.getBoolean("tap_click", true),
-        tapAndDrag = sp.getBoolean("tap_drag", true),
         longPressDrag = sp.getBoolean("lp_drag", true),
         longPressMs = sp.getInt("lp_ms", 420),
         threeFingerTapAction = sp.getString("three_tap_action", null)?.let {
