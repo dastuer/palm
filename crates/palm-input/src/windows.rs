@@ -15,15 +15,30 @@
 //! - Guaranteed `release_all()` cleanup on disconnect, pause, revoke, or Drop.
 
 use std::ffi::c_void;
+use std::os::windows::process::CommandExt;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use palm_protocol::{ButtonAction, MediaAction, ModifierState, MouseBtn, ScrollPhase};
-use windows_sys::Win32::Foundation::{GlobalFree, POINT};
+use palm_protocol::{ButtonAction, MediaAction, MediaState, ModifierState, MouseBtn, ScrollPhase};
+use windows_sys::core::{BOOL, GUID};
+use windows_sys::Win32::Devices::Display::{
+    DestroyPhysicalMonitors, GetMonitorBrightness, GetNumberOfPhysicalMonitorsFromHMONITOR,
+    GetPhysicalMonitorsFromHMONITOR, PHYSICAL_MONITOR, SetMonitorBrightness,
+};
+use windows_sys::Win32::Foundation::{GlobalFree, HANDLE, LPARAM, POINT, RECT};
+use windows_sys::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
+use windows_sys::Win32::Media::Audio::{MMDeviceEnumerator, eConsole, eRender};
+use windows_sys::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows_sys::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::System::Shutdown::LockWorkStation;
+use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSE_EVENT_FLAGS,
@@ -169,6 +184,8 @@ pub struct WindowsBackend {
     scroll_rem_y: f64,
     /// Accumulated pinch permille for discrete Ctrl+Wheel zoom steps.
     pinch_acc: i32,
+    /// Non-blocking worker channel for brightness adjustment (DDC/CI + laptop WMI).
+    brightness_tx: mpsc::Sender<i32>,
 }
 
 impl Drop for WindowsBackend {
@@ -177,11 +194,126 @@ impl Drop for WindowsBackend {
     }
 }
 
+fn enable_per_monitor_dpi() {
+    unsafe {
+        // Dynamically probe SetProcessDpiAwarenessContext (Win10 1703+) so binaries still run on older Windows.
+        let user32: Vec<u16> = "user32.dll\0".encode_utf16().collect();
+        let hmod = GetModuleHandleW(user32.as_ptr());
+        if !hmod.is_null() {
+            if let Some(proc_fn) =
+                GetProcAddress(hmod, b"SetProcessDpiAwarenessContext\0".as_ptr())
+            {
+                let set_ctx: unsafe extern "system" fn(*mut c_void) -> BOOL =
+                    std::mem::transmute(proc_fn);
+                if set_ctx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) != 0 {
+                    return;
+                }
+            }
+        }
+        let _ = SetProcessDPIAware();
+    }
+}
+
+fn spawn_brightness_worker() -> mpsc::Sender<i32> {
+    let (tx, rx) = mpsc::channel::<i32>();
+    let _ = std::thread::Builder::new()
+        .name("palm-win-bright".into())
+        .spawn(move || {
+            while let Ok(first_delta) = rx.recv() {
+                // Coalesce burst taps into a single smooth brightness step.
+                let mut total = first_delta;
+                while let Ok(more) = rx.try_recv() {
+                    total += more;
+                }
+                if total == 0 {
+                    continue;
+                }
+                let step = total.clamp(-50, 50);
+                if !adjust_ddcci_brightness(step) {
+                    let _ = adjust_wmi_brightness(step);
+                }
+            }
+        });
+    tx
+}
+
+unsafe extern "system" fn collect_monitors(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    data: LPARAM,
+) -> BOOL {
+    let list = unsafe { &mut *(data as *mut Vec<HMONITOR>) };
+    list.push(hmon);
+    1
+}
+
+/// Adjust external HDMI/DP monitor brightness via native Win32 DDC/CI (`dxva2.dll`).
+fn adjust_ddcci_brightness(delta_pct: i32) -> bool {
+    let mut monitors: Vec<HMONITOR> = Vec::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(collect_monitors),
+            (&mut monitors as *mut Vec<HMONITOR>) as LPARAM,
+        );
+    }
+    let mut adjusted_any = false;
+    for hmon in monitors {
+        let mut count: u32 = 0;
+        if unsafe { GetNumberOfPhysicalMonitorsFromHMONITOR(hmon, &mut count) } == 0 || count == 0 {
+            continue;
+        }
+        let mut phys = vec![PHYSICAL_MONITOR::default(); count as usize];
+        if unsafe { GetPhysicalMonitorsFromHMONITOR(hmon, count, phys.as_mut_ptr()) } == 0 {
+            continue;
+        }
+        for pm in &phys {
+            let mut min_b = 0u32;
+            let mut cur_b = 0u32;
+            let mut max_b = 0u32;
+            if unsafe {
+                GetMonitorBrightness(pm.hPhysicalMonitor as HANDLE, &mut min_b, &mut cur_b, &mut max_b)
+            } != 0
+                && max_b > min_b
+            {
+                let span = (max_b - min_b) as f64;
+                let step = ((span * (delta_pct as f64) / 100.0).round() as i64)
+                    .max(if delta_pct > 0 { 1 } else { i64::MIN })
+                    .min(if delta_pct < 0 { -1 } else { i64::MAX });
+                let target = (cur_b as i64 + step).clamp(min_b as i64, max_b as i64) as u32;
+                if unsafe { SetMonitorBrightness(pm.hPhysicalMonitor as HANDLE, target) } != 0 {
+                    adjusted_any = true;
+                }
+            }
+        }
+        unsafe {
+            let _ = DestroyPhysicalMonitors(count, phys.as_ptr());
+        }
+    }
+    adjusted_any
+}
+
+/// Adjust internal laptop display brightness via hidden PowerShell WMI (zero console flash).
+fn adjust_wmi_brightness(delta_pct: i32) -> bool {
+    let script = "\
+        $cur = (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightness -ErrorAction Stop | Select-Object -First 1).CurrentBrightness; \
+        $next = [Math]::Max(0, [Math]::Min(100, [int]$cur + [int]$env:PALM_BRIGHT_DELTA)); \
+        (Get-CimInstance -Namespace root/WMI -ClassName WmiMonitorBrightnessMethods -ErrorAction Stop | Select-Object -First 1) | Invoke-CimMethod -MethodName WmiSetBrightness -Arguments @{ Brightness = [byte]$next; Timeout = [uint32]1 } | Out-Null";
+    std::process::Command::new("powershell.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .env("PALM_BRIGHT_DELTA", delta_pct.to_string())
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 impl WindowsBackend {
     pub fn new() -> Self {
-        unsafe {
-            let _ = SetProcessDPIAware();
-        }
+        enable_per_monitor_dpi();
+        let brightness_tx = spawn_brightness_worker();
         let mut backend = Self {
             exact_pos: None,
             last_move_at: None,
@@ -194,6 +326,7 @@ impl WindowsBackend {
             scroll_rem_x: 0.0,
             scroll_rem_y: 0.0,
             pinch_acc: 0,
+            brightness_tx,
         };
         backend.refresh_virtual_screen();
         tracing::info!(
@@ -201,7 +334,7 @@ impl WindowsBackend {
             vy = backend.vy,
             vw = backend.vw,
             vh = backend.vh,
-            "input backend: Windows SendInput (DPI-aware)"
+            "input backend: Windows SendInput (Per-Monitor DPI-aware)"
         );
         backend
     }
@@ -569,8 +702,12 @@ impl InputBackend for WindowsBackend {
             MediaAction::VolUp => vk::VOLUME_UP,
             MediaAction::VolDown => vk::VOLUME_DOWN,
             MediaAction::Mute => vk::VOLUME_MUTE,
-            MediaAction::BrightUp | MediaAction::BrightDown => {
-                tracing::debug!("brightness keys are not supported via Win32 SendInput");
+            MediaAction::BrightUp => {
+                let _ = self.brightness_tx.send(10);
+                return Ok(());
+            }
+            MediaAction::BrightDown => {
+                let _ = self.brightness_tx.send(-10);
                 return Ok(());
             }
             MediaAction::DisplaySleep | MediaAction::DisplayWake => unreachable!(),
@@ -676,9 +813,12 @@ impl InputBackend for WindowsBackend {
         ));
         std::fs::write(&tmp_path, bytes)?;
         let status = std::process::Command::new("powershell.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
                 "-STA",
                 "-Command",
                 "Add-Type -AssemblyName System.Windows.Forms; Add-Type -AssemblyName System.Drawing; $img = [System.Drawing.Image]::FromFile($env:PALM_CLIP_IMG); try { [System.Windows.Forms.Clipboard]::SetImage($img) } finally { $img.Dispose() }",
@@ -697,6 +837,7 @@ impl InputBackend for WindowsBackend {
         let safe = crate::validate_http_url(url)?;
         // Pass URL directly to url.dll without cmd.exe shell interpretation.
         let status = std::process::Command::new("rundll32.exe")
+            .creation_flags(CREATE_NO_WINDOW)
             .args(["url.dll,FileProtocolHandler", &safe])
             .status()?;
         if !status.success() {
@@ -709,4 +850,185 @@ impl InputBackend for WindowsBackend {
         // Windows UIPI cannot be reliably queried ahead of time; elevated windows require Run as Administrator.
         true
     }
+}
+
+// ---------------------------------------------------------------------------
+// Live Windows Core Audio Media / Volume / Mute Query (COM, zero subprocesses)
+// ---------------------------------------------------------------------------
+
+const IID_IMM_DEVICE_ENUMERATOR: GUID =
+    GUID::from_u128(0xa95664d2_9614_4f35_a746_de8db63617e6);
+const IID_IAUDIO_ENDPOINT_VOLUME: GUID =
+    GUID::from_u128(0x5cdf2c82_841e_4546_9722_0cf74078229a);
+const IID_IAUDIO_METER_INFORMATION: GUID =
+    GUID::from_u128(0xc02216f6_8c67_4b5b_9d00_d008e73e0064);
+
+unsafe fn com_release(ptr: *mut c_void) {
+    if !ptr.is_null() {
+        let vtbl = unsafe { *(ptr as *const *const *const c_void) };
+        let release: unsafe extern "system" fn(*mut c_void) -> u32 =
+            unsafe { std::mem::transmute(*vtbl.add(2)) };
+        unsafe {
+            release(ptr);
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalNowPlaying {
+    #[serde(default)]
+    app_name: String,
+    #[serde(default)]
+    playing: bool,
+    #[serde(default)]
+    has_music: bool,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+}
+
+fn read_musicfree_now_playing() -> Option<LocalNowPlaying> {
+    let appdata = std::env::var_os("APPDATA")?;
+    let path = std::path::PathBuf::from(appdata)
+        .join("musicfree-desktop")
+        .join("now-playing.json");
+    // Ignore stale files (> 12 hours old) if app exited uncleanly.
+    let meta = std::fs::metadata(&path).ok()?;
+    if let Ok(modified) = meta.modified() {
+        if let Ok(age) = modified.elapsed() {
+            if age > Duration::from_secs(12 * 3600) {
+                return None;
+            }
+        }
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<LocalNowPlaying>(&raw).ok()
+}
+
+pub fn query_media_state() -> MediaState {
+    let mut state = MediaState::default();
+
+    unsafe {
+        let hr_init = CoInitializeEx(std::ptr::null(), COINIT_MULTITHREADED as u32);
+        let should_uninit = hr_init >= 0; // S_OK (0) or S_FALSE (1); RPC_E_CHANGED_MODE (<0) means already STA.
+
+        let mut enumerator: *mut c_void = std::ptr::null_mut();
+        let hr = CoCreateInstance(
+            &MMDeviceEnumerator,
+            std::ptr::null_mut(),
+            CLSCTX_ALL,
+            &IID_IMM_DEVICE_ENUMERATOR,
+            &mut enumerator,
+        );
+        if hr >= 0 && !enumerator.is_null() {
+            let enum_vtbl = *(enumerator as *const *const *const c_void);
+            let get_default: unsafe extern "system" fn(
+                *mut c_void,
+                i32,
+                i32,
+                *mut *mut c_void,
+            ) -> i32 = std::mem::transmute(*enum_vtbl.add(4));
+            let mut device: *mut c_void = std::ptr::null_mut();
+            if get_default(enumerator, eRender, eConsole, &mut device) >= 0 && !device.is_null() {
+                let dev_vtbl = *(device as *const *const *const c_void);
+                let activate: unsafe extern "system" fn(
+                    *mut c_void,
+                    *const GUID,
+                    u32,
+                    *mut c_void,
+                    *mut *mut c_void,
+                ) -> i32 = std::mem::transmute(*dev_vtbl.add(3));
+
+                // 1) Volume & Mute via IAudioEndpointVolume
+                let mut ep_vol: *mut c_void = std::ptr::null_mut();
+                if activate(
+                    device,
+                    &IID_IAUDIO_ENDPOINT_VOLUME,
+                    CLSCTX_ALL,
+                    std::ptr::null_mut(),
+                    &mut ep_vol,
+                ) >= 0
+                    && !ep_vol.is_null()
+                {
+                    let vol_vtbl = *(ep_vol as *const *const *const c_void);
+                    let get_vol: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+                        std::mem::transmute(*vol_vtbl.add(9));
+                    let get_mute: unsafe extern "system" fn(*mut c_void, *mut i32) -> i32 =
+                        std::mem::transmute(*vol_vtbl.add(15));
+                    let mut level: f32 = 0.0;
+                    if get_vol(ep_vol, &mut level) >= 0 {
+                        state.volume = Some((level.clamp(0.0, 1.0) * 100.0).round() as u8);
+                    }
+                    let mut muted: i32 = 0;
+                    if get_mute(ep_vol, &mut muted) >= 0 {
+                        state.muted = muted != 0;
+                    }
+                    com_release(ep_vol);
+                }
+
+                // 2) Active audio playback detection via IAudioMeterInformation::GetPeakValue
+                let mut meter: *mut c_void = std::ptr::null_mut();
+                if activate(
+                    device,
+                    &IID_IAUDIO_METER_INFORMATION,
+                    CLSCTX_ALL,
+                    std::ptr::null_mut(),
+                    &mut meter,
+                ) >= 0
+                    && !meter.is_null()
+                {
+                    let meter_vtbl = *(meter as *const *const *const c_void);
+                    let get_peak: unsafe extern "system" fn(*mut c_void, *mut f32) -> i32 =
+                        std::mem::transmute(*meter_vtbl.add(3));
+                    let mut peak: f32 = 0.0;
+                    if get_peak(meter, &mut peak) >= 0 && peak > 0.001 {
+                        state.is_playing = true;
+                    }
+                    com_release(meter);
+                }
+
+                com_release(device);
+            }
+            com_release(enumerator);
+        }
+
+        if should_uninit {
+            CoUninitialize();
+        }
+    }
+
+    if let Some(mf) = read_musicfree_now_playing() {
+        let app = mf.app_name.trim();
+        let app_name = if app.is_empty() {
+            "MusicFreeDesktop".to_string()
+        } else {
+            app.to_string()
+        };
+        if mf.playing {
+            state.is_playing = true;
+            state.app_name = Some(app_name);
+            let t = mf.title.trim();
+            if !t.is_empty() {
+                state.title = Some(t.to_string());
+            }
+            let a = mf.artist.trim();
+            if !a.is_empty() {
+                state.artist = Some(a.to_string());
+            }
+        } else if mf.has_music && !state.is_playing {
+            state.app_name = Some(app_name);
+            let t = mf.title.trim();
+            if !t.is_empty() {
+                state.title = Some(t.to_string());
+            }
+            let a = mf.artist.trim();
+            if !a.is_empty() {
+                state.artist = Some(a.to_string());
+            }
+        }
+    }
+
+    state
 }

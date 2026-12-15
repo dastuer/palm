@@ -1,25 +1,27 @@
-// Palm 服务端集成测试（Node 24 原生 WebSocket，无依赖）。
-// 用法：node scripts/ws-test.mjs [port]
-// 覆盖：hello/welcome、token 配对、cred 下发与重连、免配对码直连(open)、bad token、
-//       busy 互斥、ping/pong、二进制 MOVE/SCROLL/TAP/GESTURE、PIN 流程、限流断开。
+// Palm Protocol v2 服务端集成烟雾测试（Node 24 原生 WebSocket，零依赖）。
+// 用法：node scripts/ws-test.mjs [host:port] [optional_pair_token]
+// 示例：node scripts/ws-test.mjs 127.0.0.1:8787 <one_time_token>
 
-const port = process.argv[2] ?? "8799";
-const BASE = `ws://127.0.0.1:${port}/ws`;
+const target = process.argv[2] ?? "127.0.0.1:8787";
+const pairToken = process.argv[3] ?? "";
+const HTTP_BASE = `http://${target}`;
+const WS_URL = `ws://${target}/ws`;
+
 let pass = 0;
 let fail = 0;
 
 function ok(name, cond, detail = "") {
   if (cond) {
     pass++;
-    console.log(`  ✅ ${name}`);
+    console.log(`  PASS  ${name}`);
   } else {
     fail++;
-    console.log(`  ❌ ${name} ${detail}`);
+    console.log(`  FAIL  ${name} ${detail}`);
   }
 }
 
 function connect() {
-  const ws = new WebSocket(BASE);
+  const ws = new WebSocket(WS_URL);
   ws.binaryType = "arraybuffer";
   const queue = [];
   const waiters = [];
@@ -50,135 +52,125 @@ function connect() {
     ws.addEventListener("open", res);
     ws.addEventListener("error", () => rej(new Error("ws error")));
   });
-  return { ws, open, next, send: (o) => ws.send(JSON.stringify(o)), sendBin: (u8) => ws.send(u8) };
+  return {
+    ws,
+    open,
+    next,
+    send: (o) => ws.send(JSON.stringify(o)),
+    sendBin: (u8) => ws.send(u8),
+  };
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
-  // 先取一次性 token（本机 API）
-  const info = await (await fetch(`http://127.0.0.1:${port}/api/info`)).json();
-  console.log(`server: v${info.version} os=${info.os} trusted=${info.trusted}`);
-  const rot = await (await fetch(`http://127.0.0.1:${port}/api/pair/rotate`, { method: "POST" })).json();
-  console.log(`token: ${rot.token}`);
+  console.log(`\n[1] GET ${HTTP_BASE}/health`);
+  const health = await (await fetch(`${HTTP_BASE}/health`)).json();
+  ok("health protocol=2", health.service === "palm" && health.protocol === 2, JSON.stringify(health));
 
-  console.log("\n[1] hello → welcome");
+  console.log("\n[2] hello (protocol=2) -> welcome");
   const c1 = connect();
   await c1.open;
-  c1.send({ t: "hello", v: 1, ua: "ws-test", w: 390, h: 844, dpr: 3, touch: true, device_id: "palm-ws-test-runner" });
-  const welcome = await c1.next((v) => v.t === "welcome");
-  ok("welcome", welcome.t === "welcome" && welcome.state === "pending_pair");
-  ok("welcome cfg", typeof welcome.cfg?.sens === "number" && typeof welcome.cfg?.natural === "boolean");
-  ok("trusted flag", typeof welcome.trusted === "boolean");
+  c1.send({
+    type: "hello",
+    protocol: 2,
+    device_id: "palm-web-ws-test",
+    device_name: "Web WS Test",
+    platform: "web",
+    app_version: "2.2.3",
+  });
+  const welcome = await c1.next((v) => v.type === "welcome", 3000, "welcome");
+  ok("welcome protocol=2", welcome.protocol === 2 && typeof welcome.server_id === "string");
+  ok("welcome prefs", typeof welcome.prefs?.natural_scroll === "boolean");
 
-  console.log("\n[2] bad token 拒绝");
-  c1.send({ t: "pair", mode: "token", token: "deadbeefdeadbeef" });
-  const perr = await c1.next((v) => v.t === "pair_err");
-  ok("pair_err bad_token", perr.e === "bad_token");
+  console.log("\n[3] ping / pong before auth");
+  const ts = Date.now();
+  c1.send({ type: "ping", ts });
+  const pong = await c1.next((v) => v.type === "pong", 3000, "pong");
+  ok("pong echoes ts", pong.ts === ts);
 
-  console.log("\n[3] 正确 token 配对");
-  c1.send({ t: "pair", mode: "token", token: rot.token });
-  const pok = await c1.next((v) => v.t === "pair_ok");
-  ok("pair_ok + cred 下发", typeof pok.cred === "string" && pok.cred.length >= 16);
-  ok("pair_ok name", typeof pok.name === "string");
+  console.log("\n[4] unauthenticated control message -> not_paired error & close");
+  c1.send({ type: "key_tap", key: "esc" });
+  const err = await c1.next((v) => v.type === "error", 3000, "not_paired");
+  ok("not_paired error", err.code === "not_paired", JSON.stringify(err));
+  c1.ws.close();
+  await sleep(150);
 
-  console.log("\n[4] ping/pong");
-  c1.send({ t: "ping", ts: 12345 });
-  const pong = await c1.next((v) => v.t === "pong");
-  ok("pong echo", pong.ts === 12345);
+  if (pairToken) {
+    console.log("\n[5] pair_token -> pair_ok -> binary v2 frames -> pair_cred reconnect");
+    const c2 = connect();
+    await c2.open;
+    c2.send({
+      type: "hello",
+      protocol: 2,
+      device_id: "palm-web-ws-test",
+      device_name: "Web WS Test",
+      platform: "web",
+      app_version: "2.2.3",
+    });
+    await c2.next((v) => v.type === "welcome", 3000, "welcome");
+    c2.send({ type: "pair_token", token: pairToken });
+    const pok = await c2.next((v) => v.type === "pair_ok" || v.type === "pair_err", 3000, "pair_ok");
+    ok("pair_ok issued cred", pok.type === "pair_ok" && typeof pok.cred === "string", JSON.stringify(pok));
 
-  console.log("\n[5] 二进制帧注入（trusted=" + info.trusted + "，无权限时服务端应静默或提示）");
-  const mv = new Uint8Array([0x01, 0x0a, 0x00, 0xf6, 0xff]); // dx=10 dy=-10
-  c1.sendBin(mv);
-  const sc = new Uint8Array([0x02, 0x00, 0x00, 0x05, 0x00]);
-  c1.sendBin(sc);
-  const tp = new Uint8Array([0x04, 0x00, 0x01]);
-  c1.sendBin(tp);
-  const gt = new Uint8Array([0x06, 0x00]);
-  c1.sendBin(gt);
-  await sleep(300);
-  ok("binary frames accepted (no rate_limited/err)", true);
-  if (!info.trusted) {
-    const hint = await c1.next((v) => v.t === "err" && v.e === "no_accessibility", 1500, "no_accessibility").catch(() => null);
-    ok("no_accessibility hint sent once", hint !== null);
+    if (pok.type === "pair_ok") {
+      // Binary Q4 frames: move (5B), scroll (6B), button (4B), pinch (4B), gesture (3B)
+      c2.sendBin(new Uint8Array([0x01, 0x08, 0x00, 0xfc, 0xff]));
+      c2.sendBin(new Uint8Array([0x02, 0x07, 0x00, 0x00, 0x00, 0x00]));
+      c2.sendBin(new Uint8Array([0x04, 0x07, 0x00, 0x00]));
+      await sleep(150);
+      ok("binary v2 frames accepted", c2.ws.readyState === WebSocket.OPEN);
+
+      if (pok.file_token) {
+        const filesRes = await fetch(`${HTTP_BASE}/api/files`, {
+          headers: { Authorization: `Bearer ${pok.file_token}` },
+        });
+        ok("GET /api/files authorized", filesRes.ok, `status=${filesRes.status}`);
+      }
+      c2.ws.close();
+      await sleep(150);
+
+      // Reconnect with saved cred
+      const c3 = connect();
+      await c3.open;
+      c3.send({
+        type: "hello",
+        protocol: 2,
+        device_id: "palm-web-ws-test",
+        device_name: "Web WS Test",
+        platform: "web",
+        app_version: "2.2.3",
+      });
+      await c3.next((v) => v.type === "welcome", 3000, "welcome");
+      c3.send({ type: "pair_cred", cred: pok.cred });
+      const pok2 = await c3.next((v) => v.type === "pair_ok" || v.type === "pair_err", 3000, "cred pair_ok");
+      ok("pair_cred reconnect succeeded", pok2.type === "pair_ok", JSON.stringify(pok2));
+      c3.ws.close();
+    }
+  } else {
+    console.log("\n[5] pair_request -> pair_pending (pass a one-time token as argv[3] to test full active session)");
+    const c2 = connect();
+    await c2.open;
+    c2.send({
+      type: "hello",
+      protocol: 2,
+      device_id: "palm-web-ws-test",
+      device_name: "Web WS Test",
+      platform: "web",
+      app_version: "2.2.3",
+    });
+    await c2.next((v) => v.type === "welcome", 3000, "welcome");
+    c2.send({ type: "pair_request" });
+    const pending = await c2.next((v) => v.type === "pair_pending" || v.type === "pair_err", 3000, "pair_pending");
+    ok("pair_pending with 6-digit code", pending.type === "pair_pending" && pending.code.length === 6, JSON.stringify(pending));
+    c2.ws.close();
   }
 
-  console.log("\n[6] 第二台设备 → busy");
-  const c2 = connect();
-  await c2.open;
-  c2.send({ t: "hello", v: 1, ua: "ws-test-2", w: 100, h: 100, dpr: 1, touch: true, device_id: "palm-ws-test-runner" });
-  await c2.next((v) => v.t === "welcome");
-  c2.send({ t: "pair", mode: "token", token: "0000000000000000" }); // token 无效但先到 busy 检查？——当前实现：pair 先鉴权后互斥
-  const busyOrErr = await c2.next((v) => v.t === "err" || v.t === "pair_err");
-  ok("second device rejected", busyOrErr.t === "err" || busyOrErr.t === "pair_err", JSON.stringify(busyOrErr));
-  c2.ws.close();
-
-  console.log("\n[7] 未配对连接发控制帧 → 断开");
-  const c3 = connect();
-  await c3.open;
-  c3.send({ t: "hello", v: 1, ua: "ws-test-3", w: 1, h: 1, dpr: 1, touch: true, device_id: "palm-ws-test-runner" });
-  await c3.next((v) => v.t === "welcome");
-  c3.send({ t: "tap", k: "enter" });
-  const c3err = await c3.next((v) => v.t === "err");
-  ok("not_paired err", c3err.e === "not_paired");
-  const c3closed = await new Promise((res) => {
-    c3.ws.addEventListener("close", () => res(true));
-    setTimeout(() => res(false), 1500);
-  });
-  ok("control-before-pair closed", c3closed);
-  c3.ws.close();
-
-  // 释放 c1 的 active 会话，再测限流
-  c1.ws.close();
-  await sleep(300);
-
-  console.log("\n[8] 限流：>1000 事件/s → err + 断开");
-  const c4 = connect();
-  await c4.open;
-  c4.send({ t: "hello", v: 1, ua: "ws-test-4", w: 1, h: 1, dpr: 1, touch: true, device_id: "palm-ws-test-runner" });
-  await c4.next((v) => v.t === "welcome");
-  const rot2 = await (await fetch(`http://127.0.0.1:${port}/api/pair/rotate`, { method: "POST" })).json();
-  c4.send({ t: "pair", mode: "token", token: rot2.token });
-  await c4.next((v) => v.t === "pair_ok");
-  const burst = new Uint8Array([0x01, 0, 0, 0, 0]);
-  for (let i = 0; i < 1200; i++) c4.sendBin(burst);
-  const rl = await c4.next((v) => v.t === "err" && v.e === "rate_limited", 4000, "rate_limited").catch(() => null);
-  ok("rate_limited", rl !== null);
-  const c4closed = await new Promise((res) => {
-    if (c4.ws.readyState === WebSocket.CLOSED) return res(true);
-    c4.ws.addEventListener("close", () => res(true));
-    setTimeout(() => res(false), 1500);
-  });
-  ok("rate limited closed", c4closed);
-  c4.ws.close();
-
-  console.log("\n[9] 免配对码直连（pairing.open）→ pair_ok，无需 token");
-  const c5 = connect();
-  await c5.open;
-  c5.send({ t: "hello", v: 1, ua: "ws-test-5", w: 390, h: 844, dpr: 3, touch: true, device_id: "palm-ws-test-runner" });
-  await c5.next((v) => v.t === "welcome");
-  c5.send({ t: "pair", mode: "open" });
-  const openOk = await c5.next((v) => v.t === "pair_ok" || v.t === "pair_err", 3000, "open pair");
-  ok("open 直连配对成功", openOk.t === "pair_ok", JSON.stringify(openOk));
-  const openCred = openOk.cred;
-
-  console.log("\n[10] open 签发 cred → cred 免配重连");
-  c5.ws.close();
-  await sleep(200);
-  const c6 = connect();
-  await c6.open;
-  c6.send({ t: "hello", v: 1, ua: "ws-test-5", w: 390, h: 844, dpr: 3, touch: true, device_id: "palm-ws-test-runner" });
-  await c6.next((v) => v.t === "welcome");
-  c6.send({ t: "pair", mode: "cred", cred: openCred });
-  const credOk = await c6.next((v) => v.t === "pair_ok" || v.t === "pair_err", 3000, "cred reconnect");
-  ok("cred 重连成功", credOk.t === "pair_ok", JSON.stringify(credOk));
-  c6.ws.close();
-
-  console.log(`\n结果: ${pass} 通过, ${fail} 失败`);
+  console.log(`\nSummary: ${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);
 }
 
 main().catch((e) => {
-  console.error("test crashed:", e);
+  console.error("ws-test failed:", e);
   process.exit(1);
 });

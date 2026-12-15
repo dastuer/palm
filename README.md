@@ -2,7 +2,7 @@
 
 > **P**hone-**A**s-**L**aptop-**M**ouse —— 把手机变成接近 Magic Trackpad 手感的无线触控板与桌面快捷遥控器。
 
-Palm v2 从底层协议、安全模型、输入注入引擎到桌面/移动端交互全面重写，当前优先完成 **macOS + Android** 生产级闭环（iOS 与 Web PWA v2 随后按同一协议与设计体系同步）。
+Palm v2 从底层协议、安全模型、输入注入引擎到桌面/移动端交互全面重写，现已打通 **macOS / Windows / Linux 桌面服务端** 与 **Android / iOS / Web PWA v2** 全端协议 v2 闭环。
 
 ## 核心特性
 
@@ -25,8 +25,12 @@ Palm v2 从底层协议、安全模型、输入注入引擎到桌面/移动端�
 - **扫码配对**：支持 `palm://pair?...` 一次性 Token 二维码
 - **安全边界隔离**：移除默认开放裸连；凭证落盘仅存 SHA-256 哈希；所有管理接口（换码、审批、吊销、改配置）仅绑定本机 `0600` Unix Domain Socket，局域网端口零管理面暴露；吊销设备立即断流并释放全部按键；同一设备闪断重连自动无缝接管（不再自锁 `busy`）
 
-### 原生 macOS 菜单栏伴侣
-- 纯原生 SwiftUI `MenuBarExtra` 毛玻璃下拉卡片（告别全屏黑框网页）、自适应单色菜单栏图标、实时 SSE 状态刷新、一键权限引导、开机自启
+### 原生 macOS 伴侣与 Windows / Linux 本地控制台
+- **macOS**：纯原生 SwiftUI `MenuBarExtra` 毛玻璃下拉卡片、自适应菜单栏图标、实时 SSE 状态刷新、App / 网页应急双二维码切换、访达共享扩展、开机自启与一键更新重启
+- **Windows / Linux**：内置 **仅监听 `127.0.0.1` + 256-bit 随机令牌** 的本地图形控制面板（SSE 实时状态、App / 网页应急双二维码、6 位码审批、设备吊销、拖拽/原生选择器文件互传、分组三指手势设置、开机自启、文件管理器右键共享与一键自动更新重启）；Windows 额外内置纯 Win32 原生系统托盘与气泡通知，Linux 支持 `notify-send` 桌面通知
+
+### Web PWA v2（零安装应急版）
+- 直接内嵌打包进各平台 `palm-server` 二进制，无需额外安装 App，手机浏览器扫描桌面端「网页应急」二维码即可打开接近原生手感的触控板、可视 IME、快捷遥控、剪贴板与双向文件互传（一次性配对令牌安全隔离在 `#t=` URL 片段中，打开即从地址栏清除）
 
 ---
 
@@ -36,17 +40,20 @@ Palm v2 从底层协议、安全模型、输入注入引擎到桌面/移动端�
 palm/
 ├── crates/
 │   ├── palm-protocol/     # 协议 v2：Q4 二进制帧 + 强类型控制消息 + 黄金向量测试
-│   ├── palm-input/        # 跨平台原生输入与剪贴板后端（macOS CGEvent / Windows SendInput / Linux X11+uinput）
-│   └── palm-server/       # 核心守护进程：WS v2 / 安全配对 / UDS 0600 管理面 / 真实网卡枚举 / mDNS
+│   ├── palm-input/        # 跨平台原生输入/媒体/亮度/剪贴板后端（macOS CGEvent / Windows SendInput+CoreAudio / Linux Wayland uinput+X11）
+│   └── palm-server/       # 核心守护进程：WS v2 / UDP 快通道 / 安全配对 / UDS & 127.0.0.1 本地控制台 / Windows 托盘 / 内嵌 Web PWA
 ├── apps/
-│   ├── macos/             # 原生 SwiftUI macOS 菜单栏伴侣 App
+│   ├── macos/             # 原生 SwiftUI macOS 菜单栏伴侣 App + 访达共享扩展
 │   └── android/           # 原生 Jetpack Compose Android 客户端
+├── clients/
+│   └── ios/               # 原生 SwiftUI + UIKit 高频触控 iOS 客户端 v2（XcodeGen）
+├── web/                   # 零依赖 TypeScript + Vite Web PWA v2（零安装应急版，自动内嵌至 palm-server）
 ├── spec/
 │   ├── protocol-v2.md     # 协议 v2 规范
 │   └── gesture-vectors.json # 跨端手势与编码黄金测试集
 └── scripts/
-    ├── build-macos.sh     # 一键构建 Rust + SwiftUI + 签名 dist/Palm.app
-    └── build-servers.sh   # 交叉编译打包 Windows x86_64 与 Linux x86_64/aarch64 独立服务端
+    ├── build-macos.sh     # 自动构建 Web PWA + Rust + SwiftUI + 签名 dist/Palm.app
+    └── build-servers.sh   # 自动构建 Web PWA 并交叉编译打包 Windows x86_64 与 Linux x86_64/aarch64 独立服务端
 ```
 
 ---
@@ -83,10 +90,9 @@ cargo run --release -p palm-server
 ./scripts/build-servers.sh
 ```
 
-- **Windows**：解压运行 `palm-server.exe`（控制管理员权限窗口时请右键「以管理员身份运行」；首次运行在防火墙弹窗中允许专用网络访问）。
-- **Linux**：解压运行 `./palm-server`（X11 桌面自动走 XTEST；Wayland 桌面自动走 `/dev/uinput`，需具备 `input` 组权限；剪贴板同步依赖 `wl-clipboard` / `xclip` / `xsel`）。
-- 启动后可直接扫描终端二维码配对，或在手机 App 点击「附近电脑」后在电脑终端按 `y` 回车同意（支持 `y` / `n` / `qr` / `update` / `channel stable|beta` 指令，亦支持 `--check-update` / `--channel` / `--update-source` 参数）。
-- **更新渠道与检查更新**：macOS 偏好设置、Android 设置页及 Windows/Linux 服务端均支持切换 **稳定版（Stable）** / **预览版（Beta）** 渠道、自定义镜像/清单源，以及一键检查与下载更新。
+- **Windows**：解压运行 `palm-server.exe`（自动常驻系统托盘，点击托盘或输入 `console` 打开本地图形控制面板；支持右键菜单「发送到手机 (Palm)」、开机自启动、Core Audio 音量/播放实时同步、DDC/CI + WMI 亮度调节与一键自更新重启；控制管理员权限窗口时请以管理员身份运行）。
+- **Linux**：解压运行 `./palm-server`（Wayland 会话优先走 `/dev/uinput` 需加入 `input` 组，X11 会话走纯 Rust XTEST；支持本地图形控制面板、`notify-send` 通知、PipeWire/PulseAudio/`playerctl` 媒体同步、`brightnessctl` 亮度控制、XDG 自启动、Dolphin/Nautilus 右键发送与一键自更新重启）。
+- 终端支持 `console`（打开图形控制面板）、`y`/`n`（审批配对）、`qr`/`web`（App / 网页应急二维码）、`send <文件路径>`、`status`、`devices`、`revoke`、`pause`/`resume`、`autostart on|off`、`share on|off`、`update`/`upgrade`、`channel stable|beta` 指令；亦支持 `--open-console` / `--send` / `--install-share` / `--autostart on|off` / `--check-update` / `--apply-update` 参数。
 
 ### 3. Android 手机端
 
@@ -98,17 +104,36 @@ cd apps/android
 # 产物：apps/android/app/build/outputs/apk/release/app-release.apk
 ```
 
-安装后确保手机与 Mac 在同一 Wi-Fi：
-1. 打开手机 Palm App，在「附近电脑」中点击你的 Mac（或点「扫码配对」扫描菜单栏二维码）；
-2. 在 Mac 菜单栏弹出的配对确认卡片中核对 6 位码并点击 **「允许连接」**，之后自动秒连。
+### 4. iOS 客户端 v2
+
+在 macOS 上使用 Xcode 15+ 与 XcodeGen 生成工程并运行：
+
+```bash
+cd clients/ios
+xcodegen generate
+open Palm.xcodeproj
+```
+
+支持协议 v2 Q4 高频触控画布、Bonjour (`_palm._tcp`) 自动发现、认证 UDP 快通道、CoreHaptics、Keychain 凭证保存、可视 IME、快捷遥控/实时媒体同步、剪贴板与双向文件互传（保存至「文件」App 的 `Palm` 目录）。
+
+### 5. Web PWA v2（零安装应急版）
+
+`palm-server` 构建时会自动内嵌 `web/dist/`；手机浏览器直接扫描电脑端「网页应急」二维码即可免安装使用。本地开发调试：
+
+```bash
+cd web
+npm install
+npm test
+npm run dev   # 代理 /ws 与 /api 至 127.0.0.1:8787
+```
 
 ---
 
 ## 路线图
 
-- [x] **v2 核心引擎**：协议 v2、macOS 生产级输入/媒体/多屏/剪贴板后端、安全与 UDS 管理面隔离
-- [x] **macOS 桌面端**：原生 SwiftUI 菜单栏伴侣与打包脚本
-- [x] **Android 客户端**：Jetpack Compose、mDNS 自动发现、新版触控引擎、原生键盘辅助条、遥控与剪贴板
-- [ ] **iOS 客户端 v2**：SwiftUI + Bonjour 自动发现 + CoreHaptics（复用 `spec/protocol-v2.md`）
-- [ ] **Web PWA v2**：极简扫码应急版（复用协议 v2 与设计 Token）
-- [x] **Windows / Linux 后端适配**：Windows `SendInput` + 原生剪贴板、Linux X11(XTEST) / Wayland(`uinput`)、跨平台虚拟桌面手势与终端交互配对
+- [x] **v2 核心引擎**：协议 v2、跨平台原生输入/媒体/亮度/多屏/剪贴板后端、安全与本地管理面隔离
+- [x] **macOS 桌面端**：原生 SwiftUI 菜单栏伴侣、访达共享扩展、App / Web 双二维码与一键更新重启
+- [x] **Windows / Linux 桌面端**：本地图形控制面板（SSE）、Windows 原生托盘与气泡通知、Linux 桌面通知、跨平台自启动 / 右键文件发送 / 一键自更新重启
+- [x] **Android 客户端**：Jetpack Compose、mDNS 自动发现、UDP 快通道、直操交互式切应用、原生键盘辅助条、遥控与双向文件互传
+- [x] **iOS 客户端 v2**：SwiftUI + 高频 UIKit 触控画布、Bonjour 自动发现、UDP 快通道、CoreHaptics 与双向文件互传
+- [x] **Web PWA v2**：零安装扫码应急版，完整复用协议 v2 与双色设计体系，内嵌至服务端开箱即用

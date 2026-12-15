@@ -1,7 +1,8 @@
-//! Local Unix Domain Socket (0600) Admin API for the macOS native MenuBar companion app.
+//! Local Admin API for native macOS MenuBar app (mode-0600 UDS) and Windows / Linux
+//! Local Admin Console (authenticated `127.0.0.1` loopback with 256-bit per-run token).
 //!
-//! Because this router ONLY binds to a mode-0600 owner-only Unix socket (never TCP/LAN),
-//! LAN peers cannot invoke pair approval, QR rotation, config updates, or device revocation.
+//! Neither transport ever binds to LAN interfaces (`0.0.0.0`), so LAN peers can NEVER
+//! invoke pair approval, QR rotation, config updates, file offers, or device revocation.
 
 use std::convert::Infallible;
 use std::path::Path;
@@ -9,22 +10,40 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, Request, State};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
+use tokio::io::AsyncWriteExt;
 
+use crate::config::random_hex;
+use crate::console_ui;
+use crate::desktop;
+use crate::files::{
+    percent_decode_utf8, resolve_download_dir, sanitize_filename, MAX_FILE_UPLOAD_BYTES,
+};
 use crate::hub::Hub;
-use crate::network::{pair_uri, primary_lan_ip, render_qr_svg};
-use crate::update::{check_for_updates, UpdateChannel};
+use crate::network::{pair_uri, primary_lan_ip, render_qr_svg, web_pair_url};
+use crate::security::ct_eq;
+use crate::update::{
+    check_for_updates, download_and_apply_update, UpdateChannel, UpdateCheckResult,
+};
 
 #[derive(Deserialize)]
 struct StatusQuery {
     ip: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct QrQuery {
+    ip: Option<String>,
+    mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -35,6 +54,11 @@ struct PairRequestAction {
 #[derive(Deserialize)]
 struct PauseReq {
     paused: bool,
+}
+
+#[derive(Deserialize)]
+struct ToggleReq {
+    enabled: bool,
 }
 
 #[derive(Deserialize)]
@@ -80,6 +104,32 @@ async fn sse_events(
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(15)))
 }
 
+async fn qr_svg(State(hub): State<Arc<Hub>>, Query(q): Query<QrQuery>) -> Response {
+    let token = hub.security.current_or_rotate_token();
+    let (id, name) = {
+        let cfg = hub.cfg.read().unwrap();
+        (cfg.server.id.clone(), cfg.server.name.clone())
+    };
+    let ip = q
+        .ip
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(primary_lan_ip);
+    let content = if q.mode.as_deref() == Some("web") {
+        web_pair_url(&ip, hub.port, &token)
+    } else {
+        pair_uri(&ip, hub.port, &token, &id, &name)
+    };
+    let svg = render_qr_svg(&content);
+    let mut resp = Response::new(Body::from(svg));
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("image/svg+xml; charset=utf-8"),
+    );
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 async fn rotate_pair(State(hub): State<Arc<Hub>>, Query(q): Query<StatusQuery>) -> Response {
     let token = hub.security.rotate_token();
     let (id, name) = {
@@ -88,10 +138,12 @@ async fn rotate_pair(State(hub): State<Arc<Hub>>, Query(q): Query<StatusQuery>) 
     };
     let ip = q.ip.unwrap_or_else(primary_lan_ip);
     let uri = pair_uri(&ip, hub.port, &token, &id, &name);
+    let web = web_pair_url(&ip, hub.port, &token);
     let qr_svg = render_qr_svg(&uri);
     hub.notify_admin();
     Json(serde_json::json!({
         "pair_uri": uri,
+        "web_url": web,
         "qr_svg": qr_svg,
     }))
     .into_response()
@@ -107,7 +159,9 @@ async fn approve_pair(
     };
     hub.notify_admin();
     match approved {
-        Some(dev) => Json(serde_json::json!({ "ok": true, "device_id": dev.device_id })).into_response(),
+        Some(dev) => {
+            Json(serde_json::json!({ "ok": true, "device_id": dev.device_id })).into_response()
+        }
         None => (StatusCode::NOT_FOUND, "pair request not found or expired").into_response(),
     }
 }
@@ -231,6 +285,39 @@ async fn update_config(State(hub): State<Arc<Hub>>, Json(patch): Json<ConfigPatc
     Json(serde_json::json!({ "ok": true, "restart_needed": restart_needed })).into_response()
 }
 
+async fn pick_download_dir(State(hub): State<Arc<Hub>>) -> Response {
+    match tokio::task::spawn_blocking(desktop::pick_folder_native).await {
+        Ok(Ok(Some(dir))) => {
+            let dir_str = dir.display().to_string();
+            let saved = {
+                let mut cfg = hub.cfg.write().unwrap();
+                cfg.server.download_dir = dir_str.clone();
+                cfg.save(&hub.cfg_path)
+            };
+            if let Err(e) = saved {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+                    .into_response();
+            }
+            hub.notify_admin();
+            Json(serde_json::json!({ "ok": true, "download_dir": dir_str })).into_response()
+        }
+        Ok(Ok(None)) => Json(serde_json::json!({ "ok": true, "cancelled": true })).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn request_trust(State(hub): State<Arc<Hub>>) -> Response {
     let trusted = hub.backend.lock().await.request_trust();
     hub.trusted.store(trusted, Ordering::Relaxed);
@@ -250,7 +337,10 @@ async fn admin_check_update(
 ) -> Response {
     let (cfg_channel, cfg_source) = {
         let cfg = hub.cfg.read().unwrap();
-        (cfg.server.update_channel.clone(), cfg.server.update_source.clone())
+        (
+            cfg.server.update_channel.clone(),
+            cfg.server.update_source.clone(),
+        )
     };
     let channel = UpdateChannel::parse(q.channel.as_deref().unwrap_or(&cfg_channel));
     let source = q.source.unwrap_or(cfg_source);
@@ -261,6 +351,74 @@ async fn admin_check_update(
             Json(serde_json::json!({ "error": e.to_string() })),
         )
             .into_response(),
+    }
+}
+
+async fn admin_apply_update(State(hub): State<Arc<Hub>>) -> Response {
+    if hub
+        .update_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({ "error": "更新任务正在进行中" })),
+        )
+            .into_response();
+    }
+    hub.notify_admin();
+
+    let (ch, src) = {
+        let cfg = hub.cfg.read().unwrap();
+        (
+            UpdateChannel::parse(&cfg.server.update_channel),
+            cfg.server.update_source.clone(),
+        )
+    };
+    let checked = match check_for_updates(hub.version, ch, &src).await {
+        Ok(r) => r,
+        Err(e) => {
+            hub.update_busy.store(false, Ordering::SeqCst);
+            hub.notify_admin();
+            return (
+                StatusCode::BAD_GATEWAY,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response();
+        }
+    };
+
+    let info = match checked {
+        UpdateCheckResult::UpdateAvailable { info, .. } => info,
+        UpdateCheckResult::UpToDate { current, .. } => {
+            hub.update_busy.store(false, Ordering::SeqCst);
+            hub.notify_admin();
+            return Json(serde_json::json!({
+                "ok": true,
+                "message": format!("当前已是最新版本 v{current}")
+            }))
+            .into_response();
+        }
+    };
+
+    match download_and_apply_update(info, hub.version).await {
+        Ok(msg) => {
+            let shutdown_tx = hub.shutdown_tx.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+                let _ = shutdown_tx.send(());
+            });
+            Json(serde_json::json!({ "ok": true, "message": msg })).into_response()
+        }
+        Err(e) => {
+            hub.update_busy.store(false, Ordering::SeqCst);
+            hub.notify_admin();
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -299,6 +457,229 @@ async fn send_files(State(hub): State<Arc<Hub>>, Json(body): Json<SendFilesReq>)
     .into_response()
 }
 
+async fn pick_and_send_files(State(hub): State<Arc<Hub>>) -> Response {
+    match tokio::task::spawn_blocking(desktop::pick_files_native).await {
+        Ok(Ok(paths)) => {
+            let mut offers = Vec::new();
+            let mut errors = Vec::new();
+            for p in paths.iter().take(50) {
+                match hub.offer_file_to_client(p) {
+                    Ok(o) => offers.push(o),
+                    Err(e) => errors.push(e.to_string()),
+                }
+            }
+            Json(serde_json::json!({
+                "ok": true,
+                "count": offers.len(),
+                "offers": offers,
+                "skipped": errors,
+            }))
+            .into_response()
+        }
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+/// Streams a local file dragged into the Local Admin Console browser window into a temporary
+/// outbox file and registers it as an outgoing offer for the connected phone.
+async fn upload_local_outbox(
+    State(hub): State<Arc<Hub>>,
+    headers: HeaderMap,
+    body: Body,
+) -> Response {
+    let raw_name = headers
+        .get("x-palm-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(percent_decode_utf8)
+        .unwrap_or_else(|| "file".into());
+    let safe_name = sanitize_filename(&raw_name);
+    let outbox_dir = std::env::temp_dir()
+        .join("palm-outbox")
+        .join(random_hex(6));
+    if let Err(e) = tokio::fs::create_dir_all(&outbox_dir).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("创建暂存目录失败: {e}") })),
+        )
+            .into_response();
+    }
+    let dest = outbox_dir.join(&safe_name);
+    let mut file = match tokio::fs::File::create(&dest).await {
+        Ok(f) => f,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("创建暂存文件失败: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let mut stream = body.into_data_stream();
+    let mut written: u64 = 0;
+    while let Some(chunk) = stream.next().await {
+        let bytes = match chunk {
+            Ok(b) => b,
+            Err(e) => {
+                drop(file);
+                let _ = tokio::fs::remove_dir_all(&outbox_dir).await;
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("读取上传数据中断: {e}") })),
+                )
+                    .into_response();
+            }
+        };
+        written = written.saturating_add(bytes.len() as u64);
+        if written > MAX_FILE_UPLOAD_BYTES {
+            drop(file);
+            let _ = tokio::fs::remove_dir_all(&outbox_dir).await;
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({ "error": "单个文件不能超过 2 GB" })),
+            )
+                .into_response();
+        }
+        if let Err(e) = file.write_all(&bytes).await {
+            drop(file);
+            let _ = tokio::fs::remove_dir_all(&outbox_dir).await;
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("写入暂存文件失败: {e}") })),
+            )
+                .into_response();
+        }
+    }
+    if let Err(e) = file.flush().await {
+        drop(file);
+        let _ = tokio::fs::remove_dir_all(&outbox_dir).await;
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("刷新文件失败: {e}") })),
+        )
+            .into_response();
+    }
+    drop(file);
+
+    match hub.offer_file_to_client(&dest) {
+        Ok(offer) => Json(serde_json::json!({ "ok": true, "offer": offer })).into_response(),
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&outbox_dir).await;
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": e.to_string() })),
+            )
+                .into_response()
+        }
+    }
+}
+
+async fn open_transfer_file(
+    State(hub): State<Arc<Hub>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some(path) = hub.files.path_for_transfer(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "文件记录不存在" })),
+        )
+            .into_response();
+    };
+    match desktop::open_path(&path) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn reveal_transfer_file(
+    State(hub): State<Arc<Hub>>,
+    AxumPath(id): AxumPath<String>,
+) -> Response {
+    let Some(path) = hub.files.path_for_transfer(&id) else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "文件记录不存在" })),
+        )
+            .into_response();
+    };
+    match desktop::reveal_in_file_manager(&path) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn open_download_dir(State(hub): State<Arc<Hub>>) -> Response {
+    let dir = {
+        let cfg = hub.cfg.read().unwrap();
+        resolve_download_dir(&cfg.server.download_dir)
+    };
+    let _ = std::fs::create_dir_all(&dir);
+    match desktop::open_path(&dir) {
+        Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn set_autostart(State(hub): State<Arc<Hub>>, Json(body): Json<ToggleReq>) -> Response {
+    match desktop::set_autostart(body.enabled) {
+        Ok(()) => {
+            hub.notify_admin();
+            Json(serde_json::json!({ "ok": true, "enabled": desktop::is_autostart_enabled() }))
+                .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn set_share_entry(State(hub): State<Arc<Hub>>, Json(body): Json<ToggleReq>) -> Response {
+    let res = if body.enabled {
+        desktop::install_share_entry()
+    } else {
+        desktop::uninstall_share_entry().map(|()| "已移除文件管理器右键共享入口".to_string())
+    };
+    match res {
+        Ok(msg) => {
+            hub.notify_admin();
+            Json(serde_json::json!({
+                "ok": true,
+                "enabled": desktop::is_share_entry_installed(),
+                "message": msg
+            }))
+            .into_response()
+        }
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
 async fn remove_transfer(
     State(hub): State<Arc<Hub>>,
     AxumPath(id): AxumPath<String>,
@@ -317,10 +698,22 @@ async fn shutdown(State(hub): State<Arc<Hub>>) -> Response {
     Json(serde_json::json!({ "ok": true })).into_response()
 }
 
+async fn console_index() -> Response {
+    let mut resp = Html(console_ui::CONSOLE_HTML).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 pub fn admin_router(hub: Arc<Hub>) -> Router {
+    let local_upload = Router::new()
+        .route("/admin/files/upload-local", post(upload_local_outbox))
+        .layer(DefaultBodyLimit::disable());
+
     Router::new()
         .route("/admin/status", get(get_status))
         .route("/admin/events", get(sse_events))
+        .route("/admin/qr.svg", get(qr_svg))
         .route("/admin/pair/rotate", post(rotate_pair))
         .route("/admin/pair/approve", post(approve_pair))
         .route("/admin/pair/reject", post(reject_pair))
@@ -328,13 +721,180 @@ pub fn admin_router(hub: Arc<Hub>) -> Router {
         .route("/admin/disconnect", post(disconnect_active))
         .route("/admin/devices/{device_id}/revoke", post(revoke_device))
         .route("/admin/config", post(update_config))
+        .route("/admin/config/pick-dir", post(pick_download_dir))
         .route("/admin/trust/request", post(request_trust))
         .route("/admin/update/check", get(admin_check_update))
+        .route("/admin/update/apply", post(admin_apply_update))
         .route("/admin/files/send", post(send_files))
+        .route("/admin/files/pick", post(pick_and_send_files))
+        .route("/admin/files/open-dir", post(open_download_dir))
+        .route("/admin/files/{id}/open", post(open_transfer_file))
+        .route("/admin/files/{id}/reveal", post(reveal_transfer_file))
         .route("/admin/files/{id}/remove", post(remove_transfer))
         .route("/admin/files/clear", post(clear_transfers))
+        .route("/admin/system/autostart", post(set_autostart))
+        .route("/admin/system/share-entry", post(set_share_entry))
         .route("/admin/shutdown", post(shutdown))
+        .merge(local_upload)
         .with_state(hub)
+}
+
+#[derive(Clone)]
+struct LoopbackAuth {
+    token: Arc<String>,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host.split(':').next().unwrap_or("");
+    bare == "127.0.0.1" || bare.eq_ignore_ascii_case("localhost")
+}
+
+fn is_loopback_origin(origin: &str) -> bool {
+    origin.starts_with("http://127.0.0.1:")
+        || origin == "http://127.0.0.1"
+        || origin.starts_with("http://localhost:")
+        || origin == "http://localhost"
+}
+
+fn extract_query_token(query: &str) -> Option<&str> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == "token" && !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+fn has_valid_cookie(headers: &HeaderMap, expected: &str) -> bool {
+    for val in headers.get_all(header::COOKIE) {
+        let Ok(raw) = val.to_str() else { continue };
+        for part in raw.split(';') {
+            if let Some((k, v)) = part.trim().split_once('=') {
+                if k.trim() == "palm_admin" && ct_eq(v.trim().as_bytes(), expected.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn has_valid_bearer(headers: &HeaderMap, expected: &str) -> bool {
+    headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.strip_prefix("Bearer "))
+        .map(|tok| ct_eq(tok.trim().as_bytes(), expected.as_bytes()))
+        .unwrap_or(false)
+}
+
+async fn loopback_auth_middleware(
+    State(auth): State<LoopbackAuth>,
+    req: Request,
+    next: Next,
+) -> Response {
+    // 1. Block DNS rebinding via Host header check.
+    if let Some(host) = req.headers().get(header::HOST).and_then(|v| v.to_str().ok()) {
+        if !is_loopback_host(host) {
+            return (StatusCode::FORBIDDEN, "invalid host").into_response();
+        }
+    }
+    // 2. Block cross-site browser requests via Origin header check.
+    if let Some(origin) = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !is_loopback_origin(origin) {
+            return (StatusCode::FORBIDDEN, "cross-origin admin access denied").into_response();
+        }
+    }
+
+    // 3. Initial browser handoff: `GET /?token=<secret>` exchanges token for an HttpOnly cookie
+    //    and redirects to `/` so the secret never lingers in the browser URL bar.
+    if req.uri().path() == "/" {
+        if let Some(q) = req.uri().query() {
+            if let Some(tok) = extract_query_token(q) {
+                if ct_eq(tok.as_bytes(), auth.token.as_bytes()) {
+                    let mut resp = StatusCode::SEE_OTHER.into_response();
+                    resp.headers_mut()
+                        .insert(header::LOCATION, HeaderValue::from_static("/"));
+                    if let Ok(cookie) = HeaderValue::from_str(&format!(
+                        "palm_admin={}; HttpOnly; SameSite=Strict; Path=/",
+                        auth.token
+                    )) {
+                        resp.headers_mut().insert(header::SET_COOKIE, cookie);
+                    }
+                    return resp;
+                }
+                return (StatusCode::UNAUTHORIZED, "invalid admin token").into_response();
+            }
+        }
+    }
+
+    if has_valid_bearer(req.headers(), &auth.token) || has_valid_cookie(req.headers(), &auth.token)
+    {
+        return next.run(req).await;
+    }
+
+    (
+        StatusCode::UNAUTHORIZED,
+        "unauthorized: open Palm Local Console from the Palm tray or terminal link",
+    )
+        .into_response()
+}
+
+/// Bind an authenticated `127.0.0.1` loopback admin server serving both `/admin/*` APIs
+/// and the self-contained Local Admin Console UI at `/`.
+pub async fn serve_loopback(hub: Arc<Hub>, token: String) -> anyhow::Result<u16> {
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await?;
+    let port = listener.local_addr()?.port();
+
+    let auth = LoopbackAuth {
+        token: Arc::new(token),
+    };
+    let router = admin_router(hub.clone())
+        .route("/", get(console_index))
+        .layer(middleware::from_fn_with_state(
+            auth,
+            loopback_auth_middleware,
+        ));
+
+    let mut shutdown_rx = hub.shutdown_tx.subscribe();
+    tracing::info!(port, "local loopback admin console ready (127.0.0.1 only)");
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.recv() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let _ = stream.set_nodelay(true);
+                    let tower_svc = router.clone();
+                    tokio::spawn(async move {
+                        use hyper::service::service_fn;
+                        use hyper_util::rt::TokioIo;
+                        use tower::Service as _;
+
+                        let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
+                            let req = req.map(Body::new);
+                            tower_svc.clone().call(req)
+                        });
+                        if let Err(e) = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(TokioIo::new(stream), svc)
+                            .await
+                        {
+                            tracing::debug!("admin loopback conn ended: {e}");
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    Ok(port)
 }
 
 #[cfg(unix)]
@@ -367,7 +927,7 @@ pub async fn serve_unix(socket_path: &Path, hub: Arc<Hub>) -> anyhow::Result<()>
                     use tower::Service as _;
 
                     let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let req = req.map(axum::body::Body::new);
+                        let req = req.map(Body::new);
                         tower_svc.clone().call(req)
                     });
                     if let Err(e) = hyper::server::conn::http1::Builder::new()

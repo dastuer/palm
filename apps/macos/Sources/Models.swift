@@ -129,6 +129,8 @@ struct AdminSnapshot: Codable, Equatable {
     let prefs: HostPrefs
     let lan_ips: [LanInterface]
     let pair_uri: String
+    let web_url: String
+    let has_web_pwa: Bool
     let active: ActiveSessionView?
     let pending_pairs: [PendingPairView]
     let devices: [PairedDeviceView]
@@ -139,7 +141,7 @@ struct AdminSnapshot: Codable, Equatable {
         case protocolVersion = "protocol"
         case os, server_id, server_name, port, trusted, paused
         case clipboard_enabled, download_dir, update_channel, auto_check_updates, update_source
-        case prefs, lan_ips, pair_uri, active, pending_pairs, devices, transfers
+        case prefs, lan_ips, pair_uri, web_url, has_web_pwa, active, pending_pairs, devices, transfers
     }
 
     init(from decoder: Decoder) throws {
@@ -160,6 +162,8 @@ struct AdminSnapshot: Codable, Equatable {
         prefs = try c.decode(HostPrefs.self, forKey: .prefs)
         lan_ips = try c.decode([LanInterface].self, forKey: .lan_ips)
         pair_uri = try c.decode(String.self, forKey: .pair_uri)
+        web_url = try c.decodeIfPresent(String.self, forKey: .web_url) ?? ""
+        has_web_pwa = try c.decodeIfPresent(Bool.self, forKey: .has_web_pwa) ?? false
         active = try c.decodeIfPresent(ActiveSessionView.self, forKey: .active)
         pending_pairs = try c.decode([PendingPairView].self, forKey: .pending_pairs)
         devices = try c.decode([PairedDeviceView].self, forKey: .devices)
@@ -169,6 +173,7 @@ struct AdminSnapshot: Codable, Equatable {
 
 struct RotateResponse: Codable {
     let pair_uri: String
+    let web_url: String?
     let qr_svg: String
 }
 

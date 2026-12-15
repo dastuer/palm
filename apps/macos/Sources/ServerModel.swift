@@ -11,6 +11,7 @@ final class ServerModel: ObservableObject {
     @Published var snapshot: AdminSnapshot?
     @Published var selectedIp: String = ""
     @Published var customPairUri: String?
+    @Published var customWebUrl: String?
     @Published var isStarting: Bool = true
     @Published var lastError: String?
     @Published var launchAtLogin: Bool = false
@@ -56,6 +57,10 @@ final class ServerModel: ObservableObject {
 
     var effectivePairUri: String {
         customPairUri ?? snapshot?.pair_uri ?? ""
+    }
+
+    var effectiveWebUrl: String {
+        customWebUrl ?? snapshot?.web_url ?? ""
     }
 
     var menuBarSymbol: String {
@@ -178,6 +183,7 @@ final class ServerModel: ObservableObject {
         // Clear custom pair URI if selected IP is the default primary IP
         if selectedIp == snap.lan_ips.first?.ip {
             customPairUri = nil
+            customWebUrl = nil
         }
         snapshot = snap
 
@@ -241,6 +247,7 @@ final class ServerModel: ObservableObject {
                let snap = try? JSONDecoder().decode(AdminSnapshot.self, from: data) {
                 await MainActor.run {
                     self.customPairUri = snap.pair_uri
+                    self.customWebUrl = snap.web_url
                 }
             }
         }
@@ -254,13 +261,16 @@ final class ServerModel: ObservableObject {
                let res = try? JSONDecoder().decode(RotateResponse.self, from: data) {
                 await MainActor.run {
                     self.customPairUri = res.pair_uri
+                    if let web = res.web_url, !web.isEmpty {
+                        self.customWebUrl = web
+                    }
                 }
             }
         }
     }
 
-    func copyPairUri() {
-        let text = effectivePairUri
+    func copyPairUri(_ overrideText: String? = nil) {
+        let text = overrideText ?? effectivePairUri
         guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)

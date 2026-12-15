@@ -12,7 +12,7 @@ Palm v2 uses a single WebSocket connection (`/ws`) carrying two clean channels:
    - Saved high-entropy device credential (`pair_cred`, stored hashed on server),
    - One-time QR token (`pair_token`), or
    - LAN discovery approval (`pair_request` → 6-digit verification code displayed on both phone & Mac → approve on Mac or submit `pair_code`).
-3. **Management plane isolation**: All admin actions (device revocation, pair approval, QR rotation, config edits) run exclusively over a local Unix Domain Socket (`0600`), never on the LAN HTTP port.
+3. **Management plane isolation**: All admin actions (device revocation, pair approval, QR rotation, config edits, file offers) run exclusively over a local owner-only Unix Domain Socket (`0600`) or an authenticated `127.0.0.1` loopback console (256-bit per-run token + strict `Host`/`Origin` validation), never on the LAN HTTP port.
 
 ## 2. Binary Frames (Client → Server, Active Session Only)
 
@@ -103,4 +103,5 @@ Because each `UDP_MOVE` carries monotonic `seq` and **cumulative** Q4 coordinate
 
 - **mDNS service**: `_palm._tcp.local.`
   - TXT records: `id=<server_id>`, `name=<server_name>`, `os=<macos|windows|linux>`, `proto=2`, `ver=2.0.0`
-- **QR URI**: `palm://pair?h=<ip>&p=<port>&t=<one_time_token>&id=<server_id>&n=<url_encoded_name>`
+- **App QR URI**: `palm://pair?h=<ip>&p=<port>&t=<one_time_token>&id=<server_id>&n=<url_encoded_name>`
+- **Web PWA v2 QR URL**: `http://<ip>:<port>/#t=<one_time_token>` (token stays in the URL fragment, is never sent over HTTP, and is stripped immediately on load via `history.replaceState`)

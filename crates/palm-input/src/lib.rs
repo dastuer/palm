@@ -277,7 +277,7 @@ pub fn create_backend() -> Box<dyn InputBackend> {
     return linux::create_backend();
 
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    return Box::new(stub::StubBackend);
+    return Box::new(stub::StubBackend::default());
 }
 
 /// Lock-free permission query so periodic trust watchers never contend with 120Hz pointer injection.
@@ -285,7 +285,10 @@ pub fn is_trusted_fast() -> bool {
     #[cfg(target_os = "macos")]
     return macos::is_process_trusted();
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    return linux::is_input_available();
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     return true;
 }
 
@@ -295,7 +298,13 @@ pub fn query_media_state() -> MediaState {
     #[cfg(target_os = "macos")]
     return macos::query_media_state();
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    return windows::query_media_state();
+
+    #[cfg(target_os = "linux")]
+    return linux::query_media_state();
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     return MediaState::default();
 }
 

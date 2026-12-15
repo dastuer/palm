@@ -4,7 +4,22 @@ use palm_protocol::{ButtonAction, MediaAction, ModifierState, MouseBtn, ScrollPh
 
 use crate::{InputBackend, Key};
 
-pub struct StubBackend;
+pub struct StubBackend {
+    trusted: bool,
+}
+
+impl StubBackend {
+    #[allow(dead_code)]
+    pub fn new(trusted: bool) -> Self {
+        Self { trusted }
+    }
+}
+
+impl Default for StubBackend {
+    fn default() -> Self {
+        Self { trusted: true }
+    }
+}
 
 impl InputBackend for StubBackend {
     fn move_rel(&mut self, _dx: f64, _dy: f64) -> anyhow::Result<()> {
@@ -50,6 +65,6 @@ impl InputBackend for StubBackend {
         Ok(())
     }
     fn trusted(&self) -> bool {
-        true
+        self.trusted
     }
 }

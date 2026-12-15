@@ -11,6 +11,14 @@ mkdir -p "$ROOT/dist"
 
 echo "Building Palm Server v${VERSION} for Windows & Linux..."
 
+if [[ -d "$ROOT/web" ]] && command -v npm >/dev/null 2>&1; then
+  echo "0/3 Building Web PWA v2 (web/dist) for server embedding..."
+  if [[ ! -d "$ROOT/web/node_modules" ]]; then
+    (cd "$ROOT/web" && npm install --no-audit --no-fund)
+  fi
+  (cd "$ROOT/web" && npm run build)
+fi
+
 echo "1/3 Building Windows x86_64 (x86_64-pc-windows-gnu)..."
 CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
   cargo build --release -p palm-server --target x86_64-pc-windows-gnu

@@ -42,23 +42,21 @@ pub struct FileAuthSession {
 
 use crate::config::{random_hex, unix_now_secs, Config};
 use crate::files::{resolve_download_dir, FileOfferView, FileStore, TransferRecordView};
-use crate::network::{enumerate_lan_ips, pair_uri, primary_lan_ip, LanInterface, MdnsHandle};
+use crate::network::{
+    enumerate_lan_ips, pair_uri, primary_lan_ip, web_pair_url, LanInterface, MdnsHandle,
+};
 use crate::security::{ct_eq, PendingPairView, Security};
 
 pub struct ActiveSession {
     pub conn_id: u64,
     pub device_id: String,
     pub device_name: String,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub platform: String,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub connected_at: u64,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub rtt_ms: Arc<AtomicU32>,
     pub kick_tx: Option<oneshot::Sender<&'static str>>,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveSessionView {
     pub device_id: String,
@@ -68,7 +66,6 @@ pub struct ActiveSessionView {
     pub rtt_ms: u32,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
 pub struct PairedDeviceView {
     pub device_id: String,
@@ -79,7 +76,6 @@ pub struct PairedDeviceView {
     pub connected: bool,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Debug, Clone, Serialize)]
 pub struct AdminSnapshot {
     pub version: &'static str,
@@ -95,9 +91,14 @@ pub struct AdminSnapshot {
     pub update_channel: String,
     pub auto_check_updates: bool,
     pub update_source: String,
+    pub autostart: bool,
+    pub share_installed: bool,
+    pub has_web_pwa: bool,
+    pub update_in_progress: bool,
     pub prefs: HostPrefs,
     pub lan_ips: Vec<LanInterface>,
     pub pair_uri: String,
+    pub web_url: String,
     pub active: Option<ActiveSessionView>,
     pub pending_pairs: Vec<PendingPairView>,
     pub devices: Vec<PairedDeviceView>,
@@ -112,7 +113,6 @@ pub struct Hub {
     pub cfg: RwLock<Config>,
     pub security: Security,
     pub backend: tokio::sync::Mutex<Box<dyn InputBackend>>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub mdns: Mutex<Option<MdnsHandle>>,
     pub active: tokio::sync::Mutex<Option<ActiveSession>>,
     /// Active authenticated UDP pointer channel (zero HoL blocking on Wi-Fi).
@@ -126,7 +126,10 @@ pub struct Hub {
     pub has_active: AtomicBool,
     pub trusted: AtomicBool,
     pub paused: AtomicBool,
+    pub update_busy: AtomicBool,
     pub conn_seq: AtomicU64,
+    /// Authenticated local loopback console URL (`http://127.0.0.1:<port>/?token=...`) when active.
+    pub admin_url: RwLock<Option<String>>,
     /// Monotonic baseline + temporary pointer-motion suppression deadline (ms since `started_at`)
     /// used right after `display_sleep` so residual finger jitter never immediately re-wakes monitors.
     pub started_at: Instant,
@@ -178,7 +181,9 @@ impl Hub {
             has_active: AtomicBool::new(false),
             trusted: AtomicBool::new(trusted),
             paused: AtomicBool::new(false),
+            update_busy: AtomicBool::new(false),
             conn_seq: AtomicU64::new(1),
+            admin_url: RwLock::new(None),
             started_at: Instant::now(),
             pointer_suppress_until_ms: AtomicU64::new(0),
             media: RwLock::new(palm_input::query_media_state()),
@@ -216,9 +221,20 @@ impl Hub {
         }
     }
 
-    /// Re-queries host audio playback / volume / mute state (lock-free CoreAudio) and broadcasts if changed.
+    /// Re-queries host audio playback / volume / mute state and broadcasts if changed.
     pub fn refresh_media(&self) -> MediaState {
-        let next = palm_input::query_media_state();
+        self.apply_media_state(palm_input::query_media_state())
+    }
+
+    /// Non-blocking media refresh safe for async periodic loops (runs external Linux probes off-thread).
+    pub async fn refresh_media_async(self: &Arc<Self>) -> MediaState {
+        let next = tokio::task::spawn_blocking(palm_input::query_media_state)
+            .await
+            .unwrap_or_default();
+        self.apply_media_state(next)
+    }
+
+    fn apply_media_state(&self, next: MediaState) -> MediaState {
         let changed = {
             let mut guard = self.media.write().unwrap();
             if *guard != next {
@@ -361,7 +377,6 @@ impl Hub {
     }
 
     /// Kick active session (if matching optional `only_device_id`, or any active session if `None`).
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub async fn kick_active(&self, only_device_id: Option<&str>, reason: &'static str) -> bool {
         let kicked = {
             let mut guard = self.active.lock().await;
@@ -424,7 +439,6 @@ impl Hub {
         Ok(offer)
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn remove_transfer(&self, id: &str) -> bool {
         if let Some(was_offer) = self.files.remove_entry(id) {
             if was_offer {
@@ -439,7 +453,6 @@ impl Hub {
         }
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn clear_completed_transfers(&self) {
         let removed_offers = self.files.clear_completed();
         for id in removed_offers {
@@ -448,7 +461,6 @@ impl Hub {
         self.notify_admin();
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub async fn snapshot(&self, override_ip: Option<&str>) -> AdminSnapshot {
         let cfg = self.cfg.read().unwrap().clone();
         let lan_ips = enumerate_lan_ips();
@@ -458,6 +470,7 @@ impl Hub {
             .unwrap_or_else(primary_lan_ip);
         let token = self.security.current_or_rotate_token();
         let uri = pair_uri(&ip, self.port, &token, &cfg.server.id, &cfg.server.name);
+        let web_url = web_pair_url(&ip, self.port, &token);
 
         let active_guard = self.active.lock().await;
         let active_dev_id = active_guard.as_ref().map(|a| a.device_id.clone());
@@ -501,9 +514,14 @@ impl Hub {
             update_channel: cfg.server.update_channel,
             auto_check_updates: cfg.server.auto_check_updates,
             update_source: cfg.server.update_source,
+            autostart: crate::desktop::is_autostart_enabled(),
+            share_installed: crate::desktop::is_share_entry_installed(),
+            has_web_pwa: crate::web_assets::HAS_WEB_PWA,
+            update_in_progress: self.update_busy.load(Ordering::Relaxed),
             prefs: cfg.prefs,
             lan_ips,
             pair_uri: uri,
+            web_url,
             active,
             pending_pairs: self.security.list_pending(),
             devices,

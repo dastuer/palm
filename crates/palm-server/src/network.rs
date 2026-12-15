@@ -109,13 +109,18 @@ pub fn primary_lan_ip() -> String {
         .unwrap_or_else(|| "127.0.0.1".into())
 }
 
-/// Build the deep-link pairing URI embedded inside QR codes.
+/// Build the deep-link pairing URI embedded inside App QR codes.
 pub fn pair_uri(ip: &str, port: u16, token: &str, server_id: &str, server_name: &str) -> String {
     let encoded_name = url_encode(server_name);
     format!("palm://pair?h={ip}&p={port}&t={token}&id={server_id}&n={encoded_name}")
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+/// Build the zero-install Web PWA v2 pairing URL (token lives strictly in the URL fragment `#t=...`
+/// so browsers never send it in HTTP requests or referrer headers).
+pub fn web_pair_url(ip: &str, port: u16, token: &str) -> String {
+    format!("http://{ip}:{port}/#t={token}")
+}
+
 pub fn render_qr_svg(content: &str) -> String {
     match qrcode::QrCode::new(content.as_bytes()) {
         Ok(code) => code
@@ -165,7 +170,6 @@ impl MdnsHandle {
         Ok(Self { daemon, fullname })
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn update(
         &mut self,
         server_id: &str,

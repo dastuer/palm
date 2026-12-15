@@ -8,7 +8,17 @@
 //! - Zero extra TLS/C crate dependencies so static musl & MinGW cross-builds stay lean and portable
 
 use std::cmp::Ordering;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+use std::process::Stdio;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+const WIN_CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(windows)]
+const WIN_DETACHED_PROCESS: u32 = 0x0000_0008;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -453,7 +463,10 @@ fn fetch_url_text_blocking(url: &str, current_version: &str) -> anyhow::Result<S
 
     // 1. Prefer curl (ships natively on macOS, Windows 10/11 System32, and most Linux distros).
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
-    match Command::new(curl_bin)
+    let mut curl_cmd = Command::new(curl_bin);
+    #[cfg(windows)]
+    curl_cmd.creation_flags(WIN_CREATE_NO_WINDOW);
+    match curl_cmd
         .args([
             "-fsSL",
             "--max-time",
@@ -505,12 +518,15 @@ fn fetch_url_text_blocking(url: &str, current_version: &str) -> anyhow::Result<S
     // 3. Windows fallback: PowerShell Invoke-WebRequest (URL passed via env var, zero injection risk).
     #[cfg(windows)]
     {
-        if let Ok(out) = Command::new("powershell")
+        if let Ok(out) = Command::new("powershell.exe")
+            .creation_flags(WIN_CREATE_NO_WINDOW)
             .env("PALM_UPDATE_URL", url)
             .env("PALM_UPDATE_UA", &ua)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
                 "-Command",
                 "$h=@{Accept='application/vnd.github+json';'User-Agent'=$env:PALM_UPDATE_UA}; (Invoke-WebRequest -UseBasicParsing -TimeoutSec 12 -Headers $h -Uri $env:PALM_UPDATE_URL).Content",
             ])
@@ -610,6 +626,372 @@ pub fn format_terminal_report(result: &UpdateCheckResult) -> String {
             }
             lines.join("\n")
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Standalone Windows / Linux Self-Update Download, Verify, Stage & Restart
+// ---------------------------------------------------------------------------
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+fn verify_executable_magic(path: &Path) -> anyhow::Result<()> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| anyhow::anyhow!("无法读取解压后的程序文件 {}: {e}", path.display()))?;
+    if bytes.len() < 1024 {
+        anyhow::bail!("下载的程序文件异常过小（{} 字节）", bytes.len());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if !bytes.starts_with(b"MZ") {
+            anyhow::bail!("下载的文件不是有效的 Windows 可执行文件 (PE)");
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if !bytes.starts_with(b"\x7fELF") {
+            anyhow::bail!("下载的文件不是有效的 Linux 可执行文件 (ELF)");
+        }
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+fn download_file_blocking(url: &str, dest: &Path, current_version: &str) -> anyhow::Result<()> {
+    let ua = format!("Palm/{current_version}");
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let mut curl = Command::new(curl_bin);
+    #[cfg(windows)]
+    curl.creation_flags(WIN_CREATE_NO_WINDOW);
+    if let Ok(out) = curl
+        .args([
+            "-fsSL",
+            "--max-time",
+            "180",
+            "-H",
+            &format!("User-Agent: {ua}"),
+            "-o",
+            &dest.to_string_lossy(),
+            url,
+        ])
+        .output()
+    {
+        if out.status.success() && dest.is_file() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if !err.is_empty() {
+            anyhow::bail!("下载更新包失败: {err}");
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        if let Ok(out) = Command::new("wget")
+            .args([
+                "-q",
+                "-T",
+                "180",
+                &format!("--header=User-Agent: {ua}"),
+                "-O",
+                &dest.to_string_lossy(),
+                url,
+            ])
+            .output()
+        {
+            if out.status.success() && dest.is_file() {
+                return Ok(());
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        if let Ok(out) = Command::new("powershell.exe")
+            .creation_flags(WIN_CREATE_NO_WINDOW)
+            .env("PALM_DL_URL", url)
+            .env("PALM_DL_OUT", dest)
+            .env("PALM_DL_UA", &ua)
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                "Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -Headers @{'User-Agent'=$env:PALM_DL_UA} -Uri $env:PALM_DL_URL -OutFile $env:PALM_DL_OUT",
+            ])
+            .output()
+        {
+            if out.status.success() && dest.is_file() {
+                return Ok(());
+            }
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            anyhow::bail!("下载更新包失败: {err}");
+        }
+    }
+
+    anyhow::bail!("下载更新包失败：未找到可用的 HTTPS 下载工具")
+}
+
+#[cfg_attr(not(any(target_os = "windows", target_os = "linux")), allow(dead_code))]
+fn find_extracted_binary(dir: &Path, expected_name: &str) -> Option<PathBuf> {
+    let direct = dir.join(expected_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let rd = std::fs::read_dir(dir).ok()?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if let Some(found) = find_extracted_binary(&p, expected_name) {
+                return Some(found);
+            }
+        } else if p.file_name().and_then(|n| n.to_str()) == Some(expected_name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// Download, verify, stage, and schedule atomic binary replacement + relaunch on Windows / Linux.
+/// Caller should immediately signal `hub.shutdown_tx` on `Ok(...)` so the staged script swaps cleanly.
+pub async fn download_and_apply_update(
+    info: UpdateInfo,
+    current_version: &str,
+) -> anyhow::Result<String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = (info, current_version);
+        anyhow::bail!("macOS 请通过菜单栏 Palm.app 内置更新器一键安装重启");
+    }
+
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
+    {
+        let download_url = info
+            .download_url
+            .clone()
+            .filter(|u| u.starts_with("https://") || u.starts_with("http://"))
+            .ok_or_else(|| anyhow::anyhow!("该版本未包含当前平台的可下载更新包，请前往发布页手动下载"))?;
+        let target_ver = info.version.clone();
+        let cur = current_version.to_string();
+
+        tokio::task::spawn_blocking(move || -> anyhow::Result<String> {
+            let current_exe = std::env::current_exe()
+                .map_err(|e| anyhow::anyhow!("无法定位当前程序路径: {e}"))?;
+            let exe_dir = current_exe
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("无法定位当前程序所在目录"))?;
+
+            // Verify install directory is writable before downloading.
+            let probe = exe_dir.join(format!(".palm-update-probe-{}", std::process::id()));
+            std::fs::write(&probe, b"ok").map_err(|e| {
+                anyhow::anyhow!(
+                    "当前安装目录无写入权限（{}）：{e}。请手动下载覆盖或以对应权限运行。",
+                    exe_dir.display()
+                )
+            })?;
+            let _ = std::fs::remove_file(&probe);
+
+            let stage_dir = std::env::temp_dir().join(format!(
+                "palm-update-{}-{}",
+                std::process::id(),
+                crate::config::unix_now_secs()
+            ));
+            let extract_dir = stage_dir.join("extracted");
+            std::fs::create_dir_all(&extract_dir)?;
+
+            let archive_name = if cfg!(windows) {
+                if download_url.to_ascii_lowercase().ends_with(".exe") {
+                    "palm-server.exe"
+                } else {
+                    "update.zip"
+                }
+            } else {
+                "update.tar.gz"
+            };
+            let archive_path = stage_dir.join(archive_name);
+            download_file_blocking(&download_url, &archive_path, &cur)?;
+
+            let expected_bin = if cfg!(windows) {
+                "palm-server.exe"
+            } else {
+                "palm-server"
+            };
+            let staged_bin = if archive_name == expected_bin {
+                archive_path.clone()
+            } else {
+                #[cfg(target_os = "windows")]
+                {
+                    // Try built-in tar.exe first, then PowerShell Expand-Archive.
+                    let tar_ok = Command::new("tar.exe")
+                        .creation_flags(WIN_CREATE_NO_WINDOW)
+                        .args([
+                            "-xf",
+                            &archive_path.to_string_lossy(),
+                            "-C",
+                            &extract_dir.to_string_lossy(),
+                        ])
+                        .status()
+                        .map(|s| s.success())
+                        .unwrap_or(false);
+                    if !tar_ok {
+                        let ps = Command::new("powershell.exe")
+                            .creation_flags(WIN_CREATE_NO_WINDOW)
+                            .env("PALM_ZIP", &archive_path)
+                            .env("PALM_OUT", &extract_dir)
+                            .args([
+                                "-NoProfile",
+                                "-NonInteractive",
+                                "-WindowStyle",
+                                "Hidden",
+                                "-Command",
+                                "Expand-Archive -Force -LiteralPath $env:PALM_ZIP -DestinationPath $env:PALM_OUT",
+                            ])
+                            .status()?;
+                        if !ps.success() {
+                            anyhow::bail!("解压 Windows 更新包失败");
+                        }
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let tar = Command::new("tar")
+                        .args([
+                            "-xzf",
+                            &archive_path.to_string_lossy(),
+                            "-C",
+                            &extract_dir.to_string_lossy(),
+                        ])
+                        .status()?;
+                    if !tar.success() {
+                        anyhow::bail!("解压 Linux 更新包失败 (tar exit {tar})");
+                    }
+                }
+                find_extracted_binary(&extract_dir, expected_bin).ok_or_else(|| {
+                    anyhow::anyhow!("更新包中未找到 {expected_bin}")
+                })?
+            };
+
+            verify_executable_magic(&staged_bin)?;
+
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&staged_bin, std::fs::Permissions::from_mode(0o755))?;
+            }
+
+            let pid = std::process::id();
+            let orig_args: Vec<String> = std::env::args()
+                .skip(1)
+                .filter(|a| a != "--apply-update" && a != "--check-update")
+                .collect();
+
+            #[cfg(target_os = "windows")]
+            {
+                let script_path = stage_dir.join("apply-update.cmd");
+                let args_joined = orig_args
+                    .iter()
+                    .map(|a| format!("\"{}\"", a.replace('"', "\"\"")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let target_s = current_exe.to_string_lossy();
+                let staged_s = staged_bin.to_string_lossy();
+                let stage_s = stage_dir.to_string_lossy();
+                let script = format!(
+                    "@echo off\r\n\
+                     setlocal\r\n\
+                     set \"TARGET={target_s}\"\r\n\
+                     set \"STAGED={staged_s}\"\r\n\
+                     set \"BACKUP={target_s}.bak\"\r\n\
+                     for /L %%i in (1,1,60) do (\r\n\
+                       tasklist /FI \"PID eq {pid}\" 2>NUL | find \"{pid}\" >NUL\r\n\
+                       if errorlevel 1 goto :swap\r\n\
+                       ping -n 1 -w 250 127.0.0.1 >NUL\r\n\
+                     )\r\n\
+                     :swap\r\n\
+                     if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >NUL 2>&1\r\n\
+                     move /Y \"%TARGET%\" \"%BACKUP%\" >NUL 2>&1\r\n\
+                     copy /Y \"%STAGED%\" \"%TARGET%\" >NUL 2>&1\r\n\
+                     if errorlevel 1 (\r\n\
+                       move /Y \"%BACKUP%\" \"%TARGET%\" >NUL 2>&1\r\n\
+                       exit /b 1\r\n\
+                     )\r\n\
+                     del /F /Q \"%BACKUP%\" >NUL 2>&1\r\n\
+                     start \"\" \"%TARGET%\" {args_joined}\r\n\
+                     rmdir /S /Q \"{stage_s}\" >NUL 2>&1\r\n"
+                );
+                std::fs::write(&script_path, script)?;
+                Command::new("cmd.exe")
+                    .creation_flags(WIN_CREATE_NO_WINDOW | WIN_DETACHED_PROCESS)
+                    .args(["/C", &script_path.to_string_lossy()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()?;
+            }
+
+            #[cfg(target_os = "linux")]
+            {
+                let script_path = stage_dir.join("apply-update.sh");
+                let sh_quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+                let args_joined = orig_args
+                    .iter()
+                    .map(|a| sh_quote(a))
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let target_q = sh_quote(&current_exe.to_string_lossy());
+                let staged_q = sh_quote(&staged_bin.to_string_lossy());
+                let stage_q = sh_quote(&stage_dir.to_string_lossy());
+                let script = format!(
+                    "#!/bin/sh\n\
+                     set -eu\n\
+                     PID={pid}\n\
+                     TARGET={target_q}\n\
+                     STAGED={staged_q}\n\
+                     BACKUP=\"${{TARGET}}.bak\"\n\
+                     i=0\n\
+                     while kill -0 \"$PID\" 2>/dev/null && [ \"$i\" -lt 60 ]; do\n\
+                       sleep 0.25\n\
+                       i=$((i + 1))\n\
+                     done\n\
+                     cp \"$STAGED\" \"${{TARGET}}.new\"\n\
+                     chmod 755 \"${{TARGET}}.new\"\n\
+                     mv -f \"$TARGET\" \"$BACKUP\" 2>/dev/null || true\n\
+                     if ! mv -f \"${{TARGET}}.new\" \"$TARGET\"; then\n\
+                       mv -f \"$BACKUP\" \"$TARGET\" 2>/dev/null || true\n\
+                       exit 1\n\
+                     fi\n\
+                     rm -f \"$BACKUP\" || true\n\
+                     rm -rf {stage_q} || true\n\
+                     nohup \"$TARGET\" {args_joined} >/dev/null 2>&1 &\n"
+                );
+                std::fs::write(&script_path, script)?;
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &script_path,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
+                }
+                Command::new("nohup")
+                    .args(["/bin/sh", &script_path.to_string_lossy()])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .or_else(|_| {
+                        Command::new("/bin/sh")
+                            .arg(&script_path)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .spawn()
+                    })?;
+            }
+
+            Ok(format!("已下载并校验 v{target_ver}，正在自动替换并重启 Palm…"))
+        })
+        .await
+        .map_err(|e| anyhow::anyhow!("执行自动更新任务异常: {e}"))?
     }
 }
 

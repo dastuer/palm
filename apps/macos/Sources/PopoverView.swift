@@ -158,6 +158,7 @@ struct PopoverView: View {
     var onHeightChange: (CGFloat) -> Void
 
     @State private var showQR: Bool = false
+    @State private var qrModeWeb: Bool = false
     @State private var isDroppingFiles: Bool = false
     @State private var armedRevokeId: String?
     @State private var headerHeight: CGFloat = 0
@@ -825,13 +826,29 @@ struct PopoverView: View {
 
             if showQR {
                 VStack(spacing: 10) {
-                    Text("在同局域网打开 Palm App 即可自动发现本机；或用 App 扫描下方二维码配对。")
+                    if snap.has_web_pwa && !model.effectiveWebUrl.isEmpty {
+                        Picker("配对方式", selection: $qrModeWeb) {
+                            Text("App 扫码").tag(false)
+                            Text("网页应急").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .controlSize(.small)
+                    }
+
+                    let activeQrContent = (qrModeWeb && !model.effectiveWebUrl.isEmpty)
+                        ? model.effectiveWebUrl
+                        : model.effectivePairUri
+
+                    Text(qrModeWeb
+                        ? "手机浏览器直接扫码打开零安装 Web PWA 触控板（无需装 App）。"
+                        : "在同局域网打开 Palm App 即可自动发现本机；或用 App 扫描下方二维码配对。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                    if let qr = ServerModel.generateQRImage(from: model.effectivePairUri) {
+                    if let qr = ServerModel.generateQRImage(from: activeQrContent) {
                         Image(nsImage: qr)
                             .interpolation(.none)
                             .resizable()
@@ -861,12 +878,12 @@ struct PopoverView: View {
 
                     HStack(spacing: 8) {
                         Button {
-                            model.copyPairUri()
+                            model.copyPairUri(activeQrContent)
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: model.copiedToast ? "checkmark" : "doc.on.doc")
                                     .font(.system(size: 11.5, weight: .medium))
-                                Text(model.copiedToast ? "已复制" : "复制配对码")
+                                Text(model.copiedToast ? "已复制" : (qrModeWeb ? "复制网页链接" : "复制配对码"))
                             }
                         }
                         .buttonStyle(PalmActionButtonStyle(variant: .secondary, height: 28, expand: true))

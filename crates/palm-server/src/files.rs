@@ -80,8 +80,7 @@ pub struct ReceivedFileClientView {
     pub created_at: u64,
 }
 
-/// Local admin UI transfer record (exposed ONLY on mode-0600 UDS Admin API).
-#[cfg_attr(not(unix), allow(dead_code))]
+/// Local admin UI transfer record (exposed ONLY on local Admin API).
 #[derive(Debug, Clone, Serialize)]
 pub struct TransferRecordView {
     pub id: String,
@@ -228,7 +227,6 @@ impl FileStore {
         }
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn remove_entry(&self, id: &str) -> Option<bool> {
         let mut g = self.entries.lock().unwrap();
         let pos = g.iter().position(|e| e.id == id)?;
@@ -238,7 +236,6 @@ impl FileStore {
 
     /// Removes completed incoming/outgoing records while keeping unreceived pending offers intact.
     /// Returns IDs of any removed entries that were still active offers so the client can drop them.
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn clear_completed(&self) -> Vec<String> {
         let mut g = self.entries.lock().unwrap();
         let mut removed_offer_ids = Vec::new();
@@ -284,7 +281,11 @@ impl FileStore {
             .collect()
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
+    pub fn path_for_transfer(&self, id: &str) -> Option<PathBuf> {
+        let g = self.entries.lock().unwrap();
+        g.iter().find(|e| e.id == id).map(|e| e.path.clone())
+    }
+
     pub fn snapshot_admin(&self) -> Vec<TransferRecordView> {
         let g = self.entries.lock().unwrap();
         g.iter()
@@ -642,7 +643,7 @@ pub async fn download_file(
 pub fn resolve_download_dir(configured: &str) -> PathBuf {
     let trimmed = configured.trim();
     if !trimmed.is_empty() {
-        if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
             if let Some(home) = home_dir() {
                 return home.join(rest);
             }
@@ -658,16 +659,47 @@ pub fn resolve_download_dir(configured: &str) -> PathBuf {
 
 pub fn default_download_dir() -> PathBuf {
     #[cfg(target_os = "linux")]
-    if let Ok(xdg) = std::env::var("XDG_DOWNLOAD_DIR") {
-        let trimmed = xdg.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+    {
+        if let Ok(xdg) = std::env::var("XDG_DOWNLOAD_DIR") {
+            let trimmed = xdg.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
+        if let Some(dir) = parse_linux_xdg_download_dir() {
+            return dir;
         }
     }
     if let Some(home) = home_dir() {
         return home.join("Downloads");
     }
     std::env::temp_dir().join("PalmDownloads")
+}
+
+#[cfg(target_os = "linux")]
+fn parse_linux_xdg_download_dir() -> Option<PathBuf> {
+    let home = home_dir()?;
+    let cfg_home = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"));
+    let raw = std::fs::read_to_string(cfg_home.join("user-dirs.dirs")).ok()?;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if let Some(val) = trimmed.strip_prefix("XDG_DOWNLOAD_DIR=") {
+            let unquoted = val.trim().trim_matches('"');
+            if let Some(rest) = unquoted.strip_prefix("$HOME/") {
+                return Some(home.join(rest));
+            }
+            if unquoted == "$HOME" {
+                return Some(home);
+            }
+            if !unquoted.is_empty() && unquoted.starts_with('/') {
+                return Some(PathBuf::from(unquoted));
+            }
+        }
+    }
+    None
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -680,6 +712,35 @@ fn home_dir() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .filter(|h| !h.is_empty())
         .map(PathBuf::from)
+}
+
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 /// Strictly sanitizes an untrusted filename from a remote client so path traversal is impossible.
@@ -699,11 +760,22 @@ pub fn sanitize_filename(raw: &str) -> String {
         })
         .collect();
 
-    // Trim leading/trailing spaces and leading dots so hidden files or `.` / `..` cannot sneak through.
-    cleaned = cleaned.trim().trim_start_matches('.').trim().to_string();
+    // Trim leading/trailing spaces, leading dots (prevent hidden/`.`/`..`), and trailing dots (invalid on Windows).
+    cleaned = cleaned
+        .trim()
+        .trim_start_matches('.')
+        .trim_end_matches(['.', ' '])
+        .trim()
+        .to_string();
 
     if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
         return "palm-file".into();
+    }
+
+    // Prefix Windows reserved device names (CON, NUL, COM1, LPT1, etc.) so files save safely cross-platform.
+    let base_stem = cleaned.split('.').next().unwrap_or("");
+    if is_windows_reserved_name(base_stem) {
+        cleaned = format!("_{cleaned}");
     }
 
     // Cap total length to 180 chars while preserving file extension.

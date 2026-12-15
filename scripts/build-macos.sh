@@ -6,6 +6,14 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
+if [[ -d "$ROOT/web" ]] && command -v npm >/dev/null 2>&1; then
+  echo "0/5 Building Web PWA v2 (web/dist)..."
+  if [[ ! -d "$ROOT/web/node_modules" ]]; then
+    (cd "$ROOT/web" && npm install --no-audit --no-fund)
+  fi
+  (cd "$ROOT/web" && npm run build)
+fi
+
 echo "1/5 Building Rust palm-server (release)..."
 cargo build --release -p palm-server
 

@@ -1,16 +1,30 @@
-//! Production-grade Linux input injection & clipboard backend (X11 XTEST + /dev/uinput Wayland).
+//! Production-grade Linux input injection & clipboard backend (Wayland /dev/uinput + X11 XTEST).
 //!
 //! Runtime selection:
-//! 1. **X11 (XTEST)** via pure-Rust `x11rb` when `DISPLAY` is set (zero C libX11 link dependency).
-//! 2. **uinput (`/dev/uinput`)** for Wayland / headless desktops (requires `input` group or udev rule).
-//! 3. Fallback to `StubBackend` with actionable diagnostics if neither is accessible.
+//! 1. On Wayland sessions (`WAYLAND_DISPLAY` or `XDG_SESSION_TYPE=wayland`), prefer **uinput (`/dev/uinput`)**
+//!    so native Wayland windows receive input (falling back to XWayland XTEST if `/dev/uinput` is inaccessible).
+//! 2. On X11 sessions (`DISPLAY`), prefer **X11 (XTEST)** via pure-Rust `x11rb` (zero C libX11 link dependency),
+//!    falling back to `/dev/uinput`.
+//! 3. Fallback to an untrusted `StubBackend` with actionable diagnostics if neither is accessible.
 
 use std::io::Write as _;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use palm_protocol::MediaState;
 
 use crate::InputBackend;
 
+static INPUT_AVAILABLE: AtomicBool = AtomicBool::new(true);
+
+pub fn is_input_available() -> bool {
+    INPUT_AVAILABLE.load(Ordering::Relaxed)
+}
+
 const SCROLL_PX_PER_STEP: f64 = 32.0;
+const HI_RES_PER_PX: f64 = 2.5;
+const HI_RES_PER_DETENT: i32 = 120;
 const PINCH_STEP_PERMILLE: i32 = 85;
 const MAX_CLIPBOARD_BYTES: usize = 128 * 1024;
 
@@ -117,12 +131,278 @@ fn linux_clipboard_set_image(mime: &str, bytes: &[u8]) -> anyhow::Result<()> {
 
 fn linux_open_url(url: &str) -> anyhow::Result<()> {
     let safe = crate::validate_http_url(url)?;
-    Command::new("xdg-open")
+    let mut child = Command::new("xdg-open")
         .arg(&safe)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    // Reap child asynchronously so long-lived daemons never accumulate zombie processes.
+    let _ = std::thread::Builder::new()
+        .name("palm-xdg-reaper".into())
+        .spawn(move || {
+            let _ = child.wait();
+        });
     Ok(())
+}
+
+fn linux_adjust_brightness(up: bool) -> bool {
+    let bc_arg = if up { "5%+" } else { "5%-" };
+    if Command::new("brightnessctl")
+        .args(["set", bc_arg])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    let light_flag = if up { "-A" } else { "-U" };
+    Command::new("light")
+        .args([light_flag, "5"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn linux_media_cli_fallback(action: palm_protocol::MediaAction) -> bool {
+    use palm_protocol::MediaAction;
+    let try_cmd = |bin: &str, args: &[&str]| -> bool {
+        Command::new(bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    match action {
+        MediaAction::PlayPause => try_cmd("playerctl", &["play-pause"]),
+        MediaAction::Next => try_cmd("playerctl", &["next"]),
+        MediaAction::Prev => try_cmd("playerctl", &["previous"]),
+        MediaAction::VolUp => {
+            try_cmd("wpctl", &["set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "5%+"])
+                || try_cmd("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "+5%"])
+        }
+        MediaAction::VolDown => {
+            try_cmd("wpctl", &["set-volume", "@DEFAULT_AUDIO_SINK@", "5%-"])
+                || try_cmd("pactl", &["set-sink-volume", "@DEFAULT_SINK@", "-5%"])
+        }
+        MediaAction::Mute => {
+            try_cmd("wpctl", &["set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"])
+                || try_cmd("pactl", &["set-sink-mute", "@DEFAULT_SINK@", "toggle"])
+        }
+        MediaAction::BrightUp => linux_adjust_brightness(true),
+        MediaAction::BrightDown => linux_adjust_brightness(false),
+        MediaAction::DisplaySleep | MediaAction::DisplayWake => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LinuxAudioTool {
+    Wpctl,
+    Pactl,
+    None,
+}
+
+fn detect_audio_tool() -> LinuxAudioTool {
+    static TOOL: OnceLock<LinuxAudioTool> = OnceLock::new();
+    *TOOL.get_or_init(|| {
+        if Command::new("wpctl")
+            .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return LinuxAudioTool::Wpctl;
+        }
+        if Command::new("pactl")
+            .args(["get-sink-volume", "@DEFAULT_SINK@"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return LinuxAudioTool::Pactl;
+        }
+        LinuxAudioTool::None
+    })
+}
+
+fn has_playerctl() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        Command::new("playerctl")
+            .arg("--version")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    })
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LocalNowPlaying {
+    #[serde(default)]
+    app_name: String,
+    #[serde(default)]
+    pid: i32,
+    #[serde(default)]
+    playing: bool,
+    #[serde(default)]
+    has_music: bool,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    artist: String,
+}
+
+fn read_musicfree_now_playing() -> Option<LocalNowPlaying> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    let path = base.join("musicfree-desktop").join("now-playing.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let np = serde_json::from_str::<LocalNowPlaying>(&raw).ok()?;
+    if np.pid > 0 {
+        let rc = unsafe { libc::kill(np.pid, 0) };
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return None;
+        }
+    }
+    Some(np)
+}
+
+pub fn query_media_state() -> MediaState {
+    let mut state = MediaState::default();
+
+    // 1) Volume & mute (PipeWire wpctl -> PulseAudio pactl)
+    match detect_audio_tool() {
+        LinuxAudioTool::Wpctl => {
+            if let Ok(out) = Command::new("wpctl")
+                .args(["get-volume", "@DEFAULT_AUDIO_SINK@"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    state.muted = s.contains("[MUTED]");
+                    if let Some(num) = s
+                        .split_whitespace()
+                        .find_map(|tok| tok.parse::<f32>().ok())
+                    {
+                        state.volume = Some((num.clamp(0.0, 1.5) * 100.0).round().min(100.0) as u8);
+                    }
+                }
+            }
+        }
+        LinuxAudioTool::Pactl => {
+            if let Ok(out) = Command::new("pactl")
+                .args(["get-sink-volume", "@DEFAULT_SINK@"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout);
+                    if let Some(pct) = s.split_whitespace().find_map(|tok| {
+                        tok.strip_suffix('%')
+                            .and_then(|n| n.parse::<u32>().ok())
+                    }) {
+                        state.volume = Some(pct.min(100) as u8);
+                    }
+                }
+            }
+            if let Ok(out) = Command::new("pactl")
+                .args(["get-sink-mute", "@DEFAULT_SINK@"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output()
+            {
+                if out.status.success() {
+                    let s = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+                    state.muted = s.contains("yes");
+                }
+            }
+        }
+        LinuxAudioTool::None => {}
+    }
+
+    // 2) Active MPRIS player metadata via playerctl
+    if has_playerctl() {
+        if let Ok(out) = Command::new("playerctl")
+            .args([
+                "metadata",
+                "--format",
+                "{{status}}\t{{playerName}}\t{{title}}\t{{artist}}",
+            ])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+        {
+            if out.status.success() {
+                let line = String::from_utf8_lossy(&out.stdout);
+                let mut parts = line.trim_end_matches(['\r', '\n']).splitn(4, '\t');
+                let status = parts.next().unwrap_or("").trim();
+                let player = parts.next().unwrap_or("").trim();
+                let title = parts.next().unwrap_or("").trim();
+                let artist = parts.next().unwrap_or("").trim();
+                state.is_playing = status.eq_ignore_ascii_case("playing");
+                if !player.is_empty() {
+                    state.app_name = Some(player.to_string());
+                }
+                if !title.is_empty() {
+                    state.title = Some(title.to_string());
+                }
+                if !artist.is_empty() {
+                    state.artist = Some(artist.to_string());
+                }
+            }
+        }
+    }
+
+    // 3) MusicFreeDesktop local bridge fallback
+    if state.title.is_none() {
+        if let Some(mf) = read_musicfree_now_playing() {
+            if mf.playing || mf.has_music {
+                if mf.playing {
+                    state.is_playing = true;
+                }
+                let app = mf.app_name.trim();
+                state.app_name = Some(if app.is_empty() {
+                    "MusicFreeDesktop".to_string()
+                } else {
+                    app.to_string()
+                });
+                let t = mf.title.trim();
+                if !t.is_empty() {
+                    state.title = Some(t.to_string());
+                }
+                let a = mf.artist.trim();
+                if !a.is_empty() {
+                    state.artist = Some(a.to_string());
+                }
+            }
+        }
+    }
+
+    state
 }
 
 /// Put all attached Linux monitors (built-in, HDMI, DisplayPort) into DPMS sleep or wake them.
@@ -230,7 +510,7 @@ mod x11 {
 
     use super::{
         PINCH_STEP_PERMILLE, SCROLL_PX_PER_STEP, linux_clipboard_get, linux_clipboard_set,
-        linux_clipboard_set_image, linux_display_power, linux_open_url,
+        linux_clipboard_set_image, linux_display_power, linux_media_cli_fallback, linux_open_url,
     };
     use crate::{InputBackend, Key};
 
@@ -347,36 +627,34 @@ mod x11 {
         }
 
         fn fake_key(&self, keycode: u8, press: bool) -> anyhow::Result<()> {
-            self.conn
-                .xtest_fake_input(
-                    if press { X_KEY_PRESS } else { X_KEY_RELEASE },
-                    keycode,
-                    0,
-                    self.root,
-                    0,
-                    0,
-                    0,
-                )?
-                .check()?;
+            self.conn.xtest_fake_input(
+                if press { X_KEY_PRESS } else { X_KEY_RELEASE },
+                keycode,
+                0,
+                self.root,
+                0,
+                0,
+                0,
+            )?;
+            self.conn.flush()?;
             Ok(())
         }
 
         fn fake_button(&self, btn: u8, press: bool) -> anyhow::Result<()> {
-            self.conn
-                .xtest_fake_input(
-                    if press {
-                        X_BUTTON_PRESS
-                    } else {
-                        X_BUTTON_RELEASE
-                    },
-                    btn,
-                    0,
-                    self.root,
-                    0,
-                    0,
-                    0,
-                )?
-                .check()?;
+            self.conn.xtest_fake_input(
+                if press {
+                    X_BUTTON_PRESS
+                } else {
+                    X_BUTTON_RELEASE
+                },
+                btn,
+                0,
+                self.root,
+                0,
+                0,
+                0,
+            )?;
+            self.conn.flush()?;
             Ok(())
         }
 
@@ -432,8 +710,8 @@ mod x11 {
             self.move_rem_y = ty - (iy as f64);
             if ix != 0 || iy != 0 {
                 self.conn
-                    .xtest_fake_input(X_MOTION_NOTIFY, 1, 0, self.root, ix, iy, 0)?
-                    .check()?;
+                    .xtest_fake_input(X_MOTION_NOTIFY, 1, 0, self.root, ix, iy, 0)?;
+                self.conn.flush()?;
             }
             Ok(())
         }
@@ -668,7 +946,9 @@ mod x11 {
                 MediaAction::DisplaySleep | MediaAction::DisplayWake => unreachable!(),
             };
             let Some(&(code, _)) = self.keymap.get(&keysym) else {
-                tracing::debug!("X11 media keysym 0x{keysym:x} not mapped in current keymap");
+                if !linux_media_cli_fallback(action) {
+                    tracing::debug!("X11 media keysym 0x{keysym:x} not mapped in current keymap");
+                }
                 return Ok(());
             };
             self.fake_key(code, true)?;
@@ -726,13 +1006,14 @@ mod uinput {
     use std::fs::{File, OpenOptions};
     use std::io::Write;
     use std::os::fd::AsRawFd;
+    use std::process::{Command, Stdio};
     use std::time::Duration;
 
     use palm_protocol::{ButtonAction, MediaAction, ModifierState, MouseBtn, ScrollPhase};
 
     use super::{
-        PINCH_STEP_PERMILLE, SCROLL_PX_PER_STEP, linux_clipboard_get, linux_clipboard_set,
-        linux_clipboard_set_image, linux_display_power, linux_open_url,
+        HI_RES_PER_DETENT, HI_RES_PER_PX, PINCH_STEP_PERMILLE, linux_clipboard_get,
+        linux_clipboard_set, linux_clipboard_set_image, linux_display_power, linux_open_url,
     };
     use crate::{InputBackend, Key};
 
@@ -931,8 +1212,10 @@ mod uinput {
         held_mods: ModifierState,
         move_rem_x: f64,
         move_rem_y: f64,
-        scroll_rem_x: f64,
-        scroll_rem_y: f64,
+        scroll_hi_rem_x: f64,
+        scroll_hi_rem_y: f64,
+        scroll_detent_rem_x: i32,
+        scroll_detent_rem_y: i32,
         pinch_acc: i32,
     }
 
@@ -955,8 +1238,10 @@ mod uinput {
                 held_mods: ModifierState::default(),
                 move_rem_x: 0.0,
                 move_rem_y: 0.0,
-                scroll_rem_x: 0.0,
-                scroll_rem_y: 0.0,
+                scroll_hi_rem_x: 0.0,
+                scroll_hi_rem_y: 0.0,
+                scroll_detent_rem_x: 0,
+                scroll_detent_rem_y: 0,
                 pinch_acc: 0,
             })
         }
@@ -1090,33 +1375,41 @@ mod uinput {
                     | ScrollPhase::MomentumEnd
                     | ScrollPhase::Cancelled
             ) {
-                self.scroll_rem_x = 0.0;
-                self.scroll_rem_y = 0.0;
+                self.scroll_hi_rem_x = 0.0;
+                self.scroll_hi_rem_y = 0.0;
+                self.scroll_detent_rem_x = 0;
+                self.scroll_detent_rem_y = 0;
             }
 
             // Client sends finger displacement (+dy = finger down, +dx = finger right).
             // Linux REL_WHEEL > 0 scrolls UP (content moves DOWN).
             // Linux REL_HWHEEL > 0 scrolls RIGHT (content moves LEFT).
+            // Kernel contract: 120 REL_WHEEL_HI_RES units == 1 REL_WHEEL detent.
             let sign_y = if natural { 1.0 } else { -1.0 };
             let sign_x = if natural { -1.0 } else { 1.0 };
-            let hi_y = (dy * 2.5 * sign_y).round() as i32;
-            let hi_x = (dx * 2.5 * sign_x).round() as i32;
+            self.scroll_hi_rem_y += dy * HI_RES_PER_PX * sign_y;
+            self.scroll_hi_rem_x += dx * HI_RES_PER_PX * sign_x;
+            let hi_y = self.scroll_hi_rem_y.trunc() as i32;
+            let hi_x = self.scroll_hi_rem_x.trunc() as i32;
+            self.scroll_hi_rem_y -= hi_y as f64;
+            self.scroll_hi_rem_x -= hi_x as f64;
+
             let mut emitted = false;
             if hi_y != 0 {
                 self.emit(EV_REL, REL_WHEEL_HI_RES, hi_y)?;
+                self.scroll_detent_rem_y += hi_y;
                 emitted = true;
             }
             if hi_x != 0 {
                 self.emit(EV_REL, REL_HWHEEL_HI_RES, hi_x)?;
+                self.scroll_detent_rem_x += hi_x;
                 emitted = true;
             }
 
-            self.scroll_rem_y += dy * sign_y;
-            self.scroll_rem_x += dx * sign_x;
-            let steps_y = (self.scroll_rem_y / SCROLL_PX_PER_STEP).trunc() as i32;
-            let steps_x = (self.scroll_rem_x / SCROLL_PX_PER_STEP).trunc() as i32;
-            self.scroll_rem_y -= (steps_y as f64) * SCROLL_PX_PER_STEP;
-            self.scroll_rem_x -= (steps_x as f64) * SCROLL_PX_PER_STEP;
+            let steps_y = self.scroll_detent_rem_y / HI_RES_PER_DETENT;
+            let steps_x = self.scroll_detent_rem_x / HI_RES_PER_DETENT;
+            self.scroll_detent_rem_y -= steps_y * HI_RES_PER_DETENT;
+            self.scroll_detent_rem_x -= steps_x * HI_RES_PER_DETENT;
             if steps_y != 0 {
                 self.emit(EV_REL, REL_WHEEL, steps_y)?;
                 emitted = true;
@@ -1277,7 +1570,21 @@ mod uinput {
                 return Ok(());
             }
 
-            // Non-ASCII Unicode fallback on Wayland/uinput via clipboard + Ctrl+V.
+            // Non-ASCII Unicode on Wayland/uinput: prefer native wtype (avoids clobbering clipboard),
+            // otherwise fall back to clipboard + Ctrl+V.
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                if let Ok(status) = Command::new("wtype")
+                    .args(["--", &normalized])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                {
+                    if status.success() {
+                        return Ok(());
+                    }
+                }
+            }
             linux_clipboard_set(&normalized)?;
             self.key_combo(&[Key::Ctrl, Key::Char('v')])
         }
@@ -1332,8 +1639,10 @@ mod uinput {
             let _ = self.set_modifiers(ModifierState::default());
             self.move_rem_x = 0.0;
             self.move_rem_y = 0.0;
-            self.scroll_rem_x = 0.0;
-            self.scroll_rem_y = 0.0;
+            self.scroll_hi_rem_x = 0.0;
+            self.scroll_hi_rem_y = 0.0;
+            self.scroll_detent_rem_x = 0;
+            self.scroll_detent_rem_y = 0;
             self.pinch_acc = 0;
             Ok(())
         }
@@ -1361,28 +1670,60 @@ mod uinput {
 }
 
 pub fn create_backend() -> Box<dyn InputBackend> {
-    if std::env::var_os("DISPLAY").is_some() {
-        match x11::X11Backend::connect() {
+    let is_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var("XDG_SESSION_TYPE")
+            .map(|v| v.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false);
+    let has_display = std::env::var_os("DISPLAY").is_some();
+
+    if is_wayland {
+        match uinput::UinputBackend::open() {
             Ok(b) => {
-                tracing::info!("input backend: Linux X11 (XTEST)");
+                INPUT_AVAILABLE.store(true, Ordering::Relaxed);
+                tracing::info!("input backend: Linux /dev/uinput (Wayland session)");
                 return Box::new(b);
             }
-            Err(e) => tracing::warn!("X11 XTEST unavailable ({e}), falling back to /dev/uinput"),
+            Err(e) => tracing::warn!(
+                "/dev/uinput unavailable on Wayland ({e}); grant access via `sudo usermod -aG input $USER` or udev rule — falling back to XWayland XTEST if available"
+            ),
+        }
+        if has_display {
+            match x11::X11Backend::connect() {
+                Ok(b) => {
+                    INPUT_AVAILABLE.store(true, Ordering::Relaxed);
+                    tracing::info!("input backend: Linux X11 XTEST (XWayland fallback)");
+                    return Box::new(b);
+                }
+                Err(e) => tracing::warn!("XWayland XTEST fallback unavailable ({e})"),
+            }
         }
     } else {
-        tracing::info!("DISPLAY not set, trying /dev/uinput (Wayland)");
-    }
-
-    match uinput::UinputBackend::open() {
-        Ok(b) => {
-            tracing::info!("input backend: Linux /dev/uinput");
-            return Box::new(b);
+        if has_display {
+            match x11::X11Backend::connect() {
+                Ok(b) => {
+                    INPUT_AVAILABLE.store(true, Ordering::Relaxed);
+                    tracing::info!("input backend: Linux X11 (XTEST)");
+                    return Box::new(b);
+                }
+                Err(e) => tracing::warn!("X11 XTEST unavailable ({e}), falling back to /dev/uinput"),
+            }
+        } else {
+            tracing::info!("DISPLAY not set, trying /dev/uinput");
         }
-        Err(e) => tracing::warn!(
-            "/dev/uinput unavailable ({e}); for Wayland grant access via `sudo usermod -aG input $USER` or udev rule"
-        ),
+
+        match uinput::UinputBackend::open() {
+            Ok(b) => {
+                INPUT_AVAILABLE.store(true, Ordering::Relaxed);
+                tracing::info!("input backend: Linux /dev/uinput");
+                return Box::new(b);
+            }
+            Err(e) => tracing::warn!(
+                "/dev/uinput unavailable ({e}); for Wayland grant access via `sudo usermod -aG input $USER` or udev rule"
+            ),
+        }
     }
 
-    tracing::warn!("no Linux input backend available; running with no-op stub backend");
-    Box::new(crate::stub::StubBackend)
+    INPUT_AVAILABLE.store(false, Ordering::Relaxed);
+    tracing::warn!("no Linux input backend available; running with untrusted stub backend");
+    Box::new(crate::stub::StubBackend::new(false))
 }

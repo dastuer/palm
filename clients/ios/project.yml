@@ -1,26 +1,74 @@
-# XcodeGen 工程定义：brew install xcodegen && xcodegen && open Palm.xcodeproj
+# XcodeGen project definition: brew install xcodegen && xcodegen generate && open Palm.xcodeproj
 name: Palm
 options:
   bundleIdPrefix: io.palm
   deploymentTarget:
-    iOS: "15.0"
+    iOS: "16.0"
 settings:
   base:
     SWIFT_VERSION: "5.9"
+    MARKETING_VERSION: "2.2.3"
+    CURRENT_PROJECT_VERSION: "10"
 targets:
   Palm:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources:
+      - Sources
     settings:
       base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.palm.client
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MACCATALYST: NO
     info:
       path: Info.plist
       properties:
         CFBundleDisplayName: Palm
-        UILaunchScreen: {}
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
-        UIRequiresFullScreen: true
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: LaunchBackground
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIRequiresFullScreen: false
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         ITSAppUsesNonExemptEncryption: false
         NSCameraUsageDescription: 扫描电脑端 Palm 二维码用于配对
+        NSLocalNetworkUsageDescription: Palm 在局域网自动发现并连接你的电脑，用于低延迟触控与文件互传。
+        NSBonjourServices:
+          - _palm._tcp
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        CFBundleURLTypes:
+          - CFBundleURLName: io.palm.client.pair
+            CFBundleURLSchemes:
+              - palm
+  PalmTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests
+    dependencies:
+      - target: Palm
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.palm.client.tests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  Palm:
+    build:
+      targets:
+        Palm: all
+        PalmTests: [test]
+    test:
+      targets:
+        - PalmTests

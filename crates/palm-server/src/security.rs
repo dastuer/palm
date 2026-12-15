@@ -285,7 +285,6 @@ impl Security {
         Some(cloned)
     }
 
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub fn revoke_device(&self, cfg: &mut Config, device_id: &str) -> bool {
         let before = cfg.devices.len();
         cfg.devices.retain(|d| d.device_id != device_id);

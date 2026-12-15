@@ -823,3 +823,157 @@ async fn bidirectional_file_transfer_auth_upload_offer_and_download() {
 
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test]
+async fn loopback_admin_console_enforces_token_host_and_origin() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (hub, _rec, _lan_port, dir) = start_test_server().await;
+    let secret = random_hex(32);
+    let port = crate::admin::serve_loopback(hub.clone(), secret.clone())
+        .await
+        .expect("loopback admin server must bind");
+
+    let send_raw = |req: String| async move {
+        let mut s = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.flush().await.unwrap();
+        let mut buf = Vec::new();
+        s.read_to_end(&mut buf).await.unwrap();
+        String::from_utf8_lossy(&buf).into_owned()
+    };
+
+    // 1. Unauthenticated request is rejected with 401.
+    let unauth = send_raw(format!(
+        "GET /admin/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(unauth.starts_with("HTTP/1.1 401"), "got: {unauth}");
+
+    // 2. DNS rebinding / foreign Host header is rejected with 403.
+    let bad_host = send_raw(format!(
+        "GET /admin/status HTTP/1.1\r\nHost: evil.example:{port}\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(bad_host.starts_with("HTTP/1.1 403"), "got: {bad_host}");
+
+    // 3. Cross-origin Origin header is rejected with 403.
+    let bad_origin = send_raw(format!(
+        "GET /admin/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(bad_origin.starts_with("HTTP/1.1 403"), "got: {bad_origin}");
+
+    // 4. Token handoff on GET /?token=... sets HttpOnly SameSite=Strict cookie & redirects to /.
+    let handoff = send_raw(format!(
+        "GET /?token={secret} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(handoff.starts_with("HTTP/1.1 303"), "got: {handoff}");
+    assert!(handoff.contains("palm_admin="));
+    assert!(handoff.contains("HttpOnly"));
+    assert!(handoff.contains("SameSite=Strict"));
+
+    // 5. Cookie authenticates GET / (console HTML) and GET /admin/qr.svg?mode=web.
+    let console = send_raw(format!(
+        "GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: palm_admin={secret}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(console.starts_with("HTTP/1.1 200"), "got: {console}");
+    assert!(console.contains("Palm 控制面板"));
+
+    let qr = send_raw(format!(
+        "GET /admin/qr.svg?mode=web HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(qr.starts_with("HTTP/1.1 200"), "got: {qr}");
+    assert!(qr.contains("<svg"));
+
+    // 6. Bearer token accesses /admin/status with web_url field.
+    let st = send_raw(format!(
+        "GET /admin/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {secret}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(st.starts_with("HTTP/1.1 200"), "got: {st}");
+    assert!(st.contains("\"web_url\""));
+
+    let _ = hub.shutdown_tx.send(());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn sanitize_filename_blocks_windows_reserved_and_trailing_dots() {
+    assert_eq!(crate::files::sanitize_filename("CON.txt"), "_CON.txt");
+    assert_eq!(crate::files::sanitize_filename("nul"), "_nul");
+    assert_eq!(crate::files::sanitize_filename("COM1.pdf"), "_COM1.pdf");
+    assert_eq!(crate::files::sanitize_filename("report.pdf...  "), "report.pdf");
+    assert_eq!(crate::files::sanitize_filename("..\\..\\secret.txt"), "secret.txt");
+}
+
+#[tokio::test]
+async fn public_router_serves_embedded_web_pwa_assets_without_admin_leak() {
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+
+    let (hub, _rec, _port, dir) = start_test_server().await;
+    let app = crate::http::public_router(hub);
+
+    let root = app
+        .clone()
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root.status(), StatusCode::OK);
+    let root_html =
+        String::from_utf8(to_bytes(root.into_body(), 1024 * 1024).await.unwrap().to_vec())
+            .unwrap();
+
+    let health = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+    let health_json: serde_json::Value = serde_json::from_slice(
+        &to_bytes(health.into_body(), 64 * 1024).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(health_json["web_pwa"], crate::web_assets::HAS_WEB_PWA);
+
+    if crate::web_assets::HAS_WEB_PWA {
+        assert!(root_html.contains("manifest.webmanifest"));
+        let manifest = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/manifest.webmanifest")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest.status(), StatusCode::OK);
+        let sw = app
+            .clone()
+            .oneshot(Request::builder().uri("/sw.js").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(sw.status(), StatusCode::OK);
+    }
+
+    // Admin routes still strictly 404 on the public router.
+    let admin_probe = app
+        .oneshot(
+            Request::builder()
+                .uri("/admin/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(admin_probe.status(), StatusCode::NOT_FOUND);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
