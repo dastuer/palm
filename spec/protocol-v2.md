@@ -24,7 +24,7 @@ All multi-byte integers are **little-endian**. `Q4` values represent `round(logi
 | `SCROLL` | `0x02` | 6 B | `[u8 0x02][u8 phase][i16 dx_q4][i16 dy_q4]` | Finger displacement (`+x` finger right, `+y` finger down) |
 | `MOUSE_BUTTON` | `0x03` | 4 B | `[u8 0x03][u8 btn][u8 action][u8 count]` | `btn`: `0=Left, 1=Right, 2=Middle`; `action`: `0=Up, 1=Down, 2=Click`; `count`: `0=auto`, `1..3=explicit` |
 | `PINCH` | `0x04` | 4 B | `[u8 0x04][u8 phase][i16 delta_permille]` | `delta_permille`: scale delta × 1000 (`+` zoom in, `-` zoom out) |
-| `GESTURE` | `0x05` | 3 B | `[u8 0x05][u8 fingers][u8 direction]` | `fingers`: `3|4`; `direction`: `0=Up, 1=Down, 2=Left, 3=Right` |
+| `GESTURE` | `0x05` | 3 B | `[u8 0x05][u8 fingers][u8 direction]` | `fingers`: `3` (others ignored); `direction`: `0=Up, 1=Down, 2=Left, 3=Right` |
 
 ### Scroll / Pinch Phases (`u8`)
 
@@ -60,7 +60,7 @@ All multi-byte integers are **little-endian**. `Q4` values represent `round(logi
 - `clipboard_get`: `{ "type": "clipboard_get" }`
 - `open_url`: `{ "type": "open_url", "url": "https://..." }` (strictly validated `http://` or `https://` URL opened in host default browser)
 - `file_ack`: `{ "type": "file_ack", "id": "...", "status": "downloaded" | "dismissed" }` (reports client download completion or dismissal for a host-offered file)
-- `update_prefs`: `{ "type": "update_prefs", "natural_scroll": true, "g3_up": "mission_control", "g4_left": "space_left", ... }`
+- `update_prefs`: `{ "type": "update_prefs", "natural_scroll": true, "g3_up": "mission_control", ... }`
 - `ping`: `{ "type": "ping", "ts": 1700000000000, "rtt_ms": 5 }` (strict unsigned integer ms; optional `rtt_ms` carries client's last measured round-trip RTT)
 
 ### Server → Client

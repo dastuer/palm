@@ -23,22 +23,14 @@ struct HostPrefs: Codable, Equatable {
     var g3_down: String
     var g3_left: String
     var g3_right: String
-    var g4_up: String
-    var g4_down: String
-    var g4_left: String
-    var g4_right: String
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         natural_scroll = try c.decodeIfPresent(Bool.self, forKey: .natural_scroll) ?? true
         g3_up = try c.decodeIfPresent(String.self, forKey: .g3_up) ?? "mission_control"
         g3_down = try c.decodeIfPresent(String.self, forKey: .g3_down) ?? "app_expose"
-        g3_left = try c.decodeIfPresent(String.self, forKey: .g3_left) ?? "space_left"
-        g3_right = try c.decodeIfPresent(String.self, forKey: .g3_right) ?? "space_right"
-        g4_up = try c.decodeIfPresent(String.self, forKey: .g4_up) ?? "mission_control"
-        g4_down = try c.decodeIfPresent(String.self, forKey: .g4_down) ?? "app_expose"
-        g4_left = try c.decodeIfPresent(String.self, forKey: .g4_left) ?? "space_left"
-        g4_right = try c.decodeIfPresent(String.self, forKey: .g4_right) ?? "space_right"
+        g3_left = try c.decodeIfPresent(String.self, forKey: .g3_left) ?? "app_prev"
+        g3_right = try c.decodeIfPresent(String.self, forKey: .g3_right) ?? "app_next"
     }
 }
 

@@ -185,10 +185,6 @@ async fn full_v2_security_pairing_takeover_and_revoke_flow() {
             g3_down: None,
             g3_left: None,
             g3_right: None,
-            g4_up: None,
-            g4_down: None,
-            g4_left: None,
-            g4_right: None,
         },
     )
     .await;
@@ -434,7 +430,7 @@ async fn udp_fast_path_authenticates_and_recovers_dropped_packets() {
 }
 
 #[tokio::test]
-async fn four_finger_gestures_middle_click_paste_image_and_open_url() {
+async fn three_finger_gestures_middle_click_paste_image_and_open_url() {
     use palm_protocol::GestureDir;
 
     let (hub, rec, port, dir) = start_test_server().await;
@@ -458,35 +454,42 @@ async fn four_finger_gestures_middle_click_paste_image_and_open_url() {
     assert!(matches!(recv_srv(&mut ws).await, ServerMessage::PairOk { .. }));
     assert!(matches!(recv_srv(&mut ws).await, ServerMessage::MediaStatus { .. }));
 
-    // 1. Update 4-finger gesture mapping and trigger 4-finger swipe + middle-click.
+    // 1. Update 3-finger gesture mapping and trigger 3-finger swipes (4-finger ignored) + middle-click.
     send_cli(
         &mut ws,
         &ClientMessage::UpdatePrefs {
             natural_scroll: None,
-            g3_up: None,
+            g3_up: Some("show_desktop".into()),
             g3_down: None,
-            g3_left: None,
-            g3_right: None,
-            g4_up: Some("show_desktop".into()),
-            g4_down: None,
-            g4_left: Some("space_left".into()),
-            g4_right: None,
+            g3_left: Some("page_back".into()),
+            g3_right: Some("page_forward".into()),
         },
     )
     .await;
     match recv_srv(&mut ws).await {
         ServerMessage::HostStatus { prefs, .. } => {
-            assert_eq!(prefs.g4_up, "show_desktop");
-            assert_eq!(prefs.g4_left, "space_left");
+            assert_eq!(prefs.g3_up, "show_desktop");
+            assert_eq!(prefs.g3_left, "page_back");
+            assert_eq!(prefs.g3_right, "page_forward");
         }
         other => panic!("expected HostStatus, got {other:?}"),
     }
 
-    let g4 = PointerEvent::Gesture {
+    let g3_up = PointerEvent::Gesture {
+        fingers: 3,
+        dir: GestureDir::Up,
+    };
+    ws.send(TMsg::Binary(g3_up.encode().into())).await.unwrap();
+    let g3_left = PointerEvent::Gesture {
+        fingers: 3,
+        dir: GestureDir::Left,
+    };
+    ws.send(TMsg::Binary(g3_left.encode().into())).await.unwrap();
+    let g4_ignored = PointerEvent::Gesture {
         fingers: 4,
         dir: GestureDir::Up,
     };
-    ws.send(TMsg::Binary(g4.encode().into())).await.unwrap();
+    ws.send(TMsg::Binary(g4_ignored.encode().into())).await.unwrap();
     let mid = PointerEvent::Button {
         btn: MouseBtn::Middle,
         action: ButtonAction::Click,
@@ -551,7 +554,7 @@ async fn four_finger_gestures_middle_click_paste_image_and_open_url() {
 
     {
         let r = rec.lock().unwrap();
-        assert_eq!(r.gestures, vec!["show_desktop"]);
+        assert_eq!(r.gestures, vec!["show_desktop", "page_back"]);
         assert_eq!(r.buttons, vec![(MouseBtn::Middle, ButtonAction::Click, 1)]);
         assert_eq!(r.clipboard, "123456");
         assert_eq!(r.pastes, 2);

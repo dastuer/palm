@@ -41,12 +41,8 @@ data class HostPrefsState(
     val naturalScroll: Boolean = true,
     val g3Up: String = "mission_control",
     val g3Down: String = "app_expose",
-    val g3Left: String = "space_left",
-    val g3Right: String = "space_right",
-    val g4Up: String = "mission_control",
-    val g4Down: String = "app_expose",
-    val g4Left: String = "space_left",
-    val g4Right: String = "space_right",
+    val g3Left: String = "app_prev",
+    val g3Right: String = "app_next",
 )
 
 sealed interface ConnPhase {
@@ -371,6 +367,7 @@ class PalmConnection(
     val fileOfferRemoved: SharedFlow<String> = _fileOfferRemoved.asSharedFlow()
 
     private var switcherModifier: String = "cmd"
+    private var gestureSwitcherActive: Boolean = false
 
     private val generation = AtomicLong(0)
     @Volatile private var ws: WebSocket? = null
@@ -408,7 +405,7 @@ class PalmConnection(
 
     fun onBackground() {
         inForeground = false
-        if (_state.value.appSwitcherActive) {
+        if (_state.value.appSwitcherActive || gestureSwitcherActive) {
             cancelAppSwitcher()
         }
         releaseWifiLock()
@@ -485,6 +482,7 @@ class PalmConnection(
 
     fun disconnect() {
         stopInternal(clearIntent = true)
+        gestureSwitcherActive = false
         _state.value = _state.value.copy(
             phase = ConnPhase.Idle,
             modifiers = ModifierBarState(),
@@ -585,11 +583,14 @@ class PalmConnection(
 
     // ---- Interactive OS App Switcher (Cmd+Tab on macOS, Alt+Tab on Windows/Linux) ----
 
-    fun startAppSwitcher() {
+    fun startAppSwitcher(forward: Boolean = true, persistent: Boolean = true) {
         val st = _state.value
         if (st.phase !is ConnPhase.Connected || st.hostPaused) return
-        if (st.appSwitcherActive) {
-            stepAppSwitcher(forward = true)
+        if (st.appSwitcherActive || gestureSwitcherActive) {
+            if (persistent && !st.appSwitcherActive) {
+                _state.value = st.copy(appSwitcherActive = true)
+            }
+            sendTabStep(forward)
             return
         }
         if (st.modifiers.anyActive) {
@@ -597,13 +598,16 @@ class PalmConnection(
         }
         val mod = if (st.hostOs.equals("macos", ignoreCase = true)) "cmd" else "alt"
         switcherModifier = mod
-        _state.value = _state.value.copy(appSwitcherActive = true)
+        if (persistent) {
+            _state.value = _state.value.copy(appSwitcherActive = true)
+        } else {
+            gestureSwitcherActive = true
+        }
         sendJson(ProtocolV2.key(mod, down = true))
-        sendJson(ProtocolV2.keyTap("tab"))
+        sendTabStep(forward)
     }
 
-    fun stepAppSwitcher(forward: Boolean) {
-        if (!_state.value.appSwitcherActive) return
+    private fun sendTabStep(forward: Boolean) {
         if (forward) {
             sendJson(ProtocolV2.keyTap("tab"))
         } else {
@@ -611,17 +615,28 @@ class PalmConnection(
         }
     }
 
+    fun stepAppSwitcher(forward: Boolean) {
+        if (!_state.value.appSwitcherActive && !gestureSwitcherActive) return
+        sendTabStep(forward)
+    }
+
     fun confirmAppSwitcher() {
-        if (!_state.value.appSwitcherActive) return
+        if (!_state.value.appSwitcherActive && !gestureSwitcherActive) return
+        gestureSwitcherActive = false
         sendJson(ProtocolV2.key(switcherModifier, down = false))
-        _state.value = _state.value.copy(appSwitcherActive = false)
+        if (_state.value.appSwitcherActive) {
+            _state.value = _state.value.copy(appSwitcherActive = false)
+        }
     }
 
     fun cancelAppSwitcher() {
-        if (!_state.value.appSwitcherActive) return
+        if (!_state.value.appSwitcherActive && !gestureSwitcherActive) return
+        gestureSwitcherActive = false
         sendJson(ProtocolV2.keyTap("esc"))
         sendJson(ProtocolV2.key(switcherModifier, down = false))
-        _state.value = _state.value.copy(appSwitcherActive = false)
+        if (_state.value.appSwitcherActive) {
+            _state.value = _state.value.copy(appSwitcherActive = false)
+        }
     }
 
     fun updateHostPrefs(
@@ -630,10 +645,6 @@ class PalmConnection(
         g3Down: String? = null,
         g3Left: String? = null,
         g3Right: String? = null,
-        g4Up: String? = null,
-        g4Down: String? = null,
-        g4Left: String? = null,
-        g4Right: String? = null,
     ) {
         sendJson(
             ProtocolV2.updatePrefs(
@@ -642,10 +653,6 @@ class PalmConnection(
                 g3Down = g3Down,
                 g3Left = g3Left,
                 g3Right = g3Right,
-                g4Up = g4Up,
-                g4Down = g4Down,
-                g4Left = g4Left,
-                g4Right = g4Right,
             ),
         )
     }
@@ -777,6 +784,7 @@ class PalmConnection(
                     is java.net.UnknownHostException -> "找不到电脑地址"
                     else -> t.message?.take(60) ?: "网络连接中断"
                 }
+                gestureSwitcherActive = false
                 _state.value = _state.value.copy(
                     phase = ConnPhase.Offline(msg),
                     fileToken = null,
@@ -791,6 +799,7 @@ class PalmConnection(
                 closeUdpFastPath()
                 releaseWifiLock()
                 val phase = _state.value.phase
+                gestureSwitcherActive = false
                 if (phase !is ConnPhase.Idle && phase !is ConnPhase.Busy) {
                     _state.value = _state.value.copy(
                         phase = ConnPhase.Offline("连接已断开"),
@@ -1066,6 +1075,7 @@ class PalmConnection(
                     "disconnected" -> {
                         wantsConnection = false
                         _toasts.tryEmit(message)
+                        gestureSwitcherActive = false
                         _state.value = _state.value.copy(
                             phase = ConnPhase.Idle,
                             fileToken = null,
@@ -1079,6 +1089,7 @@ class PalmConnection(
                         reconnectJob?.cancel()
                         closeUdpFastPath()
                         releaseWifiLock()
+                        gestureSwitcherActive = false
                         _state.value = _state.value.copy(
                             phase = ConnPhase.Offline(message),
                             fileToken = null,
@@ -1106,12 +1117,8 @@ class PalmConnection(
             naturalScroll = obj.optBoolean("natural_scroll", true),
             g3Up = obj.optString("g3_up", "mission_control"),
             g3Down = obj.optString("g3_down", "app_expose"),
-            g3Left = obj.optString("g3_left", "space_left"),
-            g3Right = obj.optString("g3_right", "space_right"),
-            g4Up = obj.optString("g4_up", "mission_control"),
-            g4Down = obj.optString("g4_down", "app_expose"),
-            g4Left = obj.optString("g4_left", "space_left"),
-            g4Right = obj.optString("g4_right", "space_right"),
+            g3Left = obj.optString("g3_left", "app_prev"),
+            g3Right = obj.optString("g3_right", "app_next"),
         )
     }
 

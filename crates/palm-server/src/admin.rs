@@ -51,10 +51,6 @@ struct ConfigPatch {
     g3_down: Option<String>,
     g3_left: Option<String>,
     g3_right: Option<String>,
-    g4_up: Option<String>,
-    g4_down: Option<String>,
-    g4_left: Option<String>,
-    g4_right: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -214,18 +210,6 @@ async fn update_config(State(hub): State<Arc<Hub>>, Json(patch): Json<ConfigPatc
         }
         if let Some(v) = patch.g3_right {
             cfg.prefs.g3_right = v;
-        }
-        if let Some(v) = patch.g4_up {
-            cfg.prefs.g4_up = v;
-        }
-        if let Some(v) = patch.g4_down {
-            cfg.prefs.g4_down = v;
-        }
-        if let Some(v) = patch.g4_left {
-            cfg.prefs.g4_left = v;
-        }
-        if let Some(v) = patch.g4_right {
-            cfg.prefs.g4_right = v;
         }
         if let Err(e) = cfg.save(&hub.cfg_path) {
             return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();

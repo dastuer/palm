@@ -84,7 +84,6 @@ fun TouchpadScreen(
     prefs: AppPrefs,
     engine: GestureEngine,
     isDragging: Boolean,
-    dragLocked: Boolean,
     hudMessage: String?,
     systemConflictHint: String?,
     imeOpen: Boolean,
@@ -103,9 +102,6 @@ fun TouchpadScreen(
     onToggleLiveMode: (Boolean) -> Unit,
     onTapModifier: (String, Boolean) -> Unit,
     onClickBarButton: (Byte, Boolean) -> Unit,
-    onDragHoldDown: () -> Unit,
-    onDragHoldUp: () -> Unit,
-    onDragLockToggle: (Boolean) -> Unit,
     onGestureBarSwipe: (Byte) -> Unit,
     onStartAppSwitcher: () -> Unit,
     onEnableGestureBar: () -> Unit,
@@ -117,8 +113,6 @@ fun TouchpadScreen(
     onPushClipboard: () -> Unit,
     onPushAndPasteClipboard: () -> Unit,
     onPullClipboard: () -> Unit,
-    onStepAppSwitcher: (Boolean) -> Unit,
-    onConfirmAppSwitcher: () -> Unit,
     onCancelAppSwitcher: () -> Unit,
     onDismissOnboarding: () -> Unit,
 ) {
@@ -139,7 +133,6 @@ fun TouchpadScreen(
                 prefs = prefs,
                 engine = engine,
                 isDragging = isDragging,
-                dragLocked = dragLocked,
                 hudMessage = hudMessage,
                 systemConflictHint = systemConflictHint,
                 imeOpen = imeOpen,
@@ -171,6 +164,7 @@ fun TouchpadScreen(
                 onDismissSystemConflict = onDismissSystemConflict,
                 onPushClipboard = onPushClipboard,
                 onPullClipboard = onPullClipboard,
+                onCancelAppSwitcher = onCancelAppSwitcher,
                 onDismissOnboarding = onDismissOnboarding,
             )
         } else {
@@ -179,7 +173,6 @@ fun TouchpadScreen(
                 prefs = prefs,
                 engine = engine,
                 isDragging = isDragging,
-                dragLocked = dragLocked,
                 hudMessage = hudMessage,
                 systemConflictHint = systemConflictHint,
                 imeOpen = imeOpen,
@@ -198,16 +191,11 @@ fun TouchpadScreen(
                 onOpenIme = onOpenIme,
                 onTapModifier = onTapModifier,
                 onClickBarButton = onClickBarButton,
-                onDragHoldDown = onDragHoldDown,
-                onDragHoldUp = onDragHoldUp,
-                onDragLockToggle = onDragLockToggle,
-                onGestureBarSwipe = onGestureBarSwipe,
-                onStartAppSwitcher = onStartAppSwitcher,
-                onEnableGestureBar = onEnableGestureBar,
                 onOpenSystemGestureSettings = onOpenSystemGestureSettings,
                 onDismissSystemConflict = onDismissSystemConflict,
                 onPushClipboard = onPushClipboard,
                 onPullClipboard = onPullClipboard,
+                onCancelAppSwitcher = onCancelAppSwitcher,
                 onDismissOnboarding = onDismissOnboarding,
             )
         }
@@ -228,16 +216,6 @@ fun TouchpadScreen(
                 modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
-
-        // Interactive OS App Switcher Overlay (⌘+Tab / Alt+Tab step-through)
-        if (connState.appSwitcherActive) {
-            AppSwitcherOverlay(
-                hostOs = connState.hostOs,
-                onStep = onStepAppSwitcher,
-                onConfirm = onConfirmAppSwitcher,
-                onCancel = onCancelAppSwitcher,
-            )
-        }
     }
 }
 
@@ -247,7 +225,6 @@ private fun LandscapeTouchpadLayout(
     prefs: AppPrefs,
     engine: GestureEngine,
     isDragging: Boolean,
-    dragLocked: Boolean,
     hudMessage: String?,
     systemConflictHint: String?,
     imeOpen: Boolean,
@@ -276,6 +253,7 @@ private fun LandscapeTouchpadLayout(
     onDismissSystemConflict: (forever: Boolean) -> Unit,
     onPushClipboard: () -> Unit,
     onPullClipboard: () -> Unit,
+    onCancelAppSwitcher: () -> Unit,
     onDismissOnboarding: () -> Unit,
 ) {
     val p = LocalPalmPalette.current
@@ -307,7 +285,7 @@ private fun LandscapeTouchpadLayout(
             ) {
                 TouchpadSurface(
                     engine = engine,
-                    isDragging = isDragging || dragLocked,
+                    isDragging = isDragging || connState.appSwitcherActive,
                     cornerRadius = 16.dp,
                     modifier = Modifier.fillMaxSize(),
                 )
@@ -321,7 +299,14 @@ private fun LandscapeTouchpadLayout(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    GestureHudPill(hudMessage = hudMessage)
+                    if (connState.appSwitcherActive) {
+                        AppSwitcherStatusPill(
+                            hostOs = connState.hostOs,
+                            onCancel = onCancelAppSwitcher,
+                        )
+                    } else {
+                        GestureHudPill(hudMessage = hudMessage)
+                    }
 
                     if (activeFileTransfer != null && !imeOpen) {
                         ActiveTransferBanner(
@@ -667,7 +652,6 @@ private fun PortraitTouchpadLayout(
     prefs: AppPrefs,
     engine: GestureEngine,
     isDragging: Boolean,
-    dragLocked: Boolean,
     hudMessage: String?,
     systemConflictHint: String?,
     imeOpen: Boolean,
@@ -686,16 +670,11 @@ private fun PortraitTouchpadLayout(
     onOpenIme: () -> Unit,
     onTapModifier: (String, Boolean) -> Unit,
     onClickBarButton: (Byte, Boolean) -> Unit,
-    onDragHoldDown: () -> Unit,
-    onDragHoldUp: () -> Unit,
-    onDragLockToggle: (Boolean) -> Unit,
-    onGestureBarSwipe: (Byte) -> Unit,
-    onStartAppSwitcher: () -> Unit,
-    onEnableGestureBar: () -> Unit,
     onOpenSystemGestureSettings: () -> Unit,
     onDismissSystemConflict: (forever: Boolean) -> Unit,
     onPushClipboard: () -> Unit,
     onPullClipboard: () -> Unit,
+    onCancelAppSwitcher: () -> Unit,
     onDismissOnboarding: () -> Unit,
 ) {
     val p = LocalPalmPalette.current
@@ -771,8 +750,8 @@ private fun PortraitTouchpadLayout(
         if (systemConflictHint != null && !imeOpen) {
             SystemConflictBanner(
                 hint = systemConflictHint,
-                showEnableButton = !prefs.showGestureBar,
-                onEnableGestureBar = onEnableGestureBar,
+                showEnableButton = false,
+                onEnableGestureBar = {},
                 onOpenSystemGestureSettings = onOpenSystemGestureSettings,
                 onDismiss = onDismissSystemConflict,
             )
@@ -786,17 +765,27 @@ private fun PortraitTouchpadLayout(
         ) {
             TouchpadSurface(
                 engine = engine,
-                isDragging = isDragging || dragLocked,
+                isDragging = isDragging || connState.appSwitcherActive,
                 modifier = Modifier.fillMaxSize(),
             )
 
-            // Ephemeral gesture HUD pill at top-center of touchpad
-            GestureHudPill(
-                hudMessage = hudMessage,
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 14.dp),
-            )
+            // Ephemeral gesture HUD pill (or compact inline app-switcher status pill) at top-center
+            if (connState.appSwitcherActive) {
+                AppSwitcherStatusPill(
+                    hostOs = connState.hostOs,
+                    onCancel = onCancelAppSwitcher,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 14.dp),
+                )
+            } else {
+                GestureHudPill(
+                    hudMessage = hudMessage,
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 14.dp),
+                )
+            }
 
             // Dismissible first-time gesture guide (disappears cleanly once user touches or dismisses)
             if (!prefs.onboardingDismissed) {
@@ -813,7 +802,7 @@ private fun PortraitTouchpadLayout(
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     Text(
-                        text = "轻点左键 · 双指滚动 / 右键 · 下方防冲突条单指拖拽 / 切桌面 / 中键",
+                        text = "轻点左键 · 双指滚动 / 右键 · 三指轻点与上下左右手势",
                         fontSize = 12.sp,
                         color = p.textSecondary,
                     )
@@ -848,25 +837,10 @@ private fun PortraitTouchpadLayout(
             }
         }
 
-        // 3b. Zero-conflict single-finger Gesture Bar (avoids Android OEM 3/4-finger screenshot/split-screen)
-        val gestureBarVisible = prefs.showGestureBar && !dockCollapsed && !imeOpen
-        if (gestureBarVisible) {
-            AntiConflictGestureBar(
-                dragLocked = dragLocked,
-                lastTouchpadMoveMs = { engine.lastPointerMoveWallMs },
-                onDragHoldDown = onDragHoldDown,
-                onDragHoldUp = onDragHoldUp,
-                onDragLockToggle = onDragLockToggle,
-                onGestureSwipe = onGestureBarSwipe,
-                onRailTap = onStartAppSwitcher,
-                onMiddleButton = { down -> onClickBarButton(ProtocolV2.BTN_MIDDLE, down) },
-            )
-        }
-
-        // 4. Optional Compact 48dp Hardware Click Bar (shows Left|Right when Gesture Bar already provides Middle)
+        // 4. Optional Compact 48dp Hardware Click Bar (Left | Right)
         if (prefs.showClickBar && !imeOpen) {
             CompactClickBar(
-                showMiddle = !gestureBarVisible,
+                showMiddle = false,
                 onButton = onClickBarButton,
             )
         }
@@ -1008,6 +982,54 @@ private fun LandscapeRailIconButton(
                     .size(7.dp)
                     .clip(CircleShape)
                     .background(if (emphasized) Color.White else p.accent),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppSwitcherStatusPill(
+    hostOs: String,
+    onCancel: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalPalmPalette.current
+    val modLabel = if (hostOs.equals("macos", ignoreCase = true)) "⌘" else "Alt"
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(p.surface.copy(alpha = 0.92f))
+            .border(1.dp, p.accent.copy(alpha = 0.55f), RoundedCornerShape(999.dp))
+            .padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Text(
+            text = modLabel,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = p.accent,
+        )
+        Text(
+            text = "左右滑切换 · 轻点确认",
+            fontSize = 12.sp,
+            fontWeight = FontWeight.Medium,
+            color = p.textPrimary,
+            maxLines = 1,
+        )
+        Box(
+            modifier = Modifier
+                .size(22.dp)
+                .clip(CircleShape)
+                .background(p.surfaceElevated)
+                .clickable(onClick = onCancel),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "取消切换",
+                tint = p.textSecondary,
+                modifier = Modifier.size(13.dp),
             )
         }
     }
@@ -1270,7 +1292,7 @@ private fun SystemConflictBanner(
                         }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
                 ) {
-                    Text("开启防冲突手势栏", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("开启横屏手势轨", fontSize = 11.5.sp, color = Color.White, fontWeight = FontWeight.SemiBold)
                 }
             }
             Box(

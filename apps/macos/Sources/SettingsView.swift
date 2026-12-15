@@ -10,28 +10,35 @@ struct SettingsView: View {
     @State private var naturalScroll: Bool = true
     @State private var g3Up: String = "mission_control"
     @State private var g3Down: String = "app_expose"
-    @State private var g3Left: String = "space_left"
-    @State private var g3Right: String = "space_right"
-    @State private var g4Up: String = "mission_control"
-    @State private var g4Down: String = "app_expose"
-    @State private var g4Left: String = "space_left"
-    @State private var g4Right: String = "space_right"
+    @State private var g3Left: String = "app_prev"
+    @State private var g3Right: String = "app_next"
     @State private var updateChannel: UpdateChannel = .stable
     @State private var autoCheckUpdates: Bool = true
     @State private var updateSource: String = ""
     @State private var savedHint: String?
     @State private var loaded = false
 
-    private let gestureOptions: [(id: String, label: String)] = [
-        ("mission_control", "调度中心"),
-        ("app_expose", "应用窗口 (Exposé)"),
-        ("space_left", "切换到左侧桌面"),
-        ("space_right", "切换到右侧桌面"),
-        ("show_desktop", "显示桌面"),
-        ("screenshot", "区域截屏"),
-        ("lock_screen", "锁定屏幕"),
-        ("display_sleep", "关闭显示器"),
-        ("none", "无动作"),
+    private let gestureGroups: [(title: String, items: [(id: String, label: String)])] = [
+        ("窗口与应用", [
+            ("mission_control", "调度中心"),
+            ("app_expose", "应用窗口 (Exposé)"),
+            ("app_switcher", "交互式应用切换"),
+            ("app_prev", "切换上一个应用"),
+            ("app_next", "切换下一个应用"),
+        ]),
+        ("桌面与浏览", [
+            ("space_left", "切换到左侧桌面"),
+            ("space_right", "切换到右侧桌面"),
+            ("page_back", "页面后退"),
+            ("page_forward", "页面前进"),
+        ]),
+        ("系统与效率", [
+            ("look_up", "查询与预览 (Look Up)"),
+            ("show_desktop", "显示桌面"),
+            ("screenshot", "区域截屏"),
+            ("lock_screen", "锁定屏幕"),
+            ("display_sleep", "关闭显示器"),
+        ]),
     ]
 
     var body: some View {
@@ -104,16 +111,12 @@ struct SettingsView: View {
                 }
             }
 
-            Section("触控与多指手势") {
+            Section("触控与三指手势") {
                 Toggle("自然滚动（内容跟随手指方向）", isOn: $naturalScroll)
                 gesturePicker("三指上滑", selection: $g3Up)
                 gesturePicker("三指下滑", selection: $g3Down)
                 gesturePicker("三指左滑", selection: $g3Left)
                 gesturePicker("三指右滑", selection: $g3Right)
-                gesturePicker("四指上滑", selection: $g4Up)
-                gesturePicker("四指下滑", selection: $g4Down)
-                gesturePicker("四指左滑", selection: $g4Left)
-                gesturePicker("四指右滑", selection: $g4Right)
             }
 
             Section("软件更新") {
@@ -398,9 +401,15 @@ struct SettingsView: View {
 
     private func gesturePicker(_ title: String, selection: Binding<String>) -> some View {
         Picker(title, selection: selection) {
-            ForEach(gestureOptions, id: \.id) { opt in
-                Text(opt.label).tag(opt.id)
+            ForEach(gestureGroups, id: \.title) { group in
+                Section(group.title) {
+                    ForEach(group.items, id: \.id) { opt in
+                        Text(opt.label).tag(opt.id)
+                    }
+                }
             }
+            Divider()
+            Text("无动作").tag("none")
         }
     }
 
@@ -430,10 +439,6 @@ struct SettingsView: View {
         g3Down = snap.prefs.g3_down
         g3Left = snap.prefs.g3_left
         g3Right = snap.prefs.g3_right
-        g4Up = snap.prefs.g4_up
-        g4Down = snap.prefs.g4_down
-        g4Left = snap.prefs.g4_left
-        g4Right = snap.prefs.g4_right
         updateChannel = UpdateChannel.parse(snap.update_channel)
         autoCheckUpdates = snap.auto_check_updates
         updateSource = snap.update_source
@@ -458,10 +463,6 @@ struct SettingsView: View {
             "g3_down": g3Down,
             "g3_left": g3Left,
             "g3_right": g3Right,
-            "g4_up": g4Up,
-            "g4_down": g4Down,
-            "g4_left": g4Left,
-            "g4_right": g4Right,
         ]
         if let port = Int(portText.trimmingCharacters(in: .whitespaces)), (1024...65535).contains(port) {
             patch["port"] = port

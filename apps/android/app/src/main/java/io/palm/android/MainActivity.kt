@@ -80,10 +80,10 @@ class MainActivity : ComponentActivity() {
     private lateinit var updateManager: UpdateManager
 
     private val isDraggingState = mutableStateOf(false)
-    private val dragLockedState = mutableStateOf(false)
     private val hudMessage = mutableStateOf<String?>(null)
     private val systemConflictHint = mutableStateOf<String?>(null)
     private val pendingShareState = mutableStateOf<PendingSharePayload?>(null)
+    private val consumedSwitcherButtons = mutableSetOf<Byte>()
     private var hudSeq = 0L
     private var lastVolumeKeyMs = 0L
 
@@ -133,11 +133,50 @@ class MainActivity : ComponentActivity() {
             },
             onSingleClickCompleted = { connection.clearStickyModifiers() },
             onSystemGestureConflict = {
-                if (!store.prefs.value.gestureConflictTipDismissed) {
+                if (!store.prefs.value.gestureConflictTipDismissed && !connection.state.value.appSwitcherActive) {
                     systemConflictHint.value = systemGestureHintForDevice()
                 }
             },
-            onReleaseExternalDrag = { releaseDragLock() },
+            onThreeFingerLookUp = {
+                if (connection.state.value.hostOs.equals("macos", ignoreCase = true)) {
+                    connection.sendCombo(listOf("ctrl", "cmd", "d"))
+                    showHud("查询与预览")
+                } else {
+                    showHud("查询与预览仅支持 macOS")
+                }
+            },
+            onThreeFingerOpenSwitcher = {
+                connection.startAppSwitcher(forward = true, persistent = true)
+            },
+            onThreeFingerSwipe = { dir ->
+                showHud(gestureActionHudLabel(gestureActionFor(connection.state.value.hostPrefs, dir)))
+            },
+            shouldThreeFingerOpenSwitcher = { dir ->
+                gestureActionFor(connection.state.value.hostPrefs, dir) == "app_switcher"
+            },
+            shouldThreeFingerAppSwitch = { dir ->
+                when (gestureActionFor(connection.state.value.hostPrefs, dir)) {
+                    "app_next" -> true
+                    "app_prev" -> false
+                    else -> null
+                }
+            },
+            onThreeFingerAppSwitchStart = { forward ->
+                connection.startAppSwitcher(forward = forward, persistent = false)
+            },
+            onThreeFingerAppSwitchStep = { forward ->
+                connection.stepAppSwitcher(forward = forward)
+            },
+            onThreeFingerAppSwitchEnd = { cancel ->
+                if (cancel) connection.cancelAppSwitcher() else connection.confirmAppSwitcher()
+            },
+            isAppSwitcherActive = { connection.state.value.appSwitcherActive },
+            onAppSwitcherStep = { forward ->
+                connection.stepAppSwitcher(forward = forward)
+            },
+            onAppSwitcherEnd = { cancel ->
+                if (cancel) connection.cancelAppSwitcher() else connection.confirmAppSwitcher()
+            },
         ).apply {
             density = resources.displayMetrics.density
             applyPrefs(store.prefs.value)
@@ -158,7 +197,6 @@ class MainActivity : ComponentActivity() {
             val scanning by discovery.scanning.collectAsState()
             val updateState by updateManager.state.collectAsState()
             val isDragging by isDraggingState
-            val dragLocked by dragLockedState
             val hud by hudMessage
             val conflictHint by systemConflictHint
             val pendingShare by pendingShareState
@@ -235,13 +273,6 @@ class MainActivity : ComponentActivity() {
                     else -> {
                         controller.show(WindowInsetsCompat.Type.systemBars())
                     }
-                }
-            }
-
-            // Auto-release one-handed drag lock if disconnected or IME/switcher opens
-            LaunchedEffect(isConnected, imeOpen, connState.appSwitcherActive) {
-                if ((!isConnected || imeOpen || connState.appSwitcherActive) && dragLockedState.value) {
-                    releaseDragLock()
                 }
             }
 
@@ -326,10 +357,6 @@ class MainActivity : ComponentActivity() {
                                 g3Down = patch.g3Down,
                                 g3Left = patch.g3Left,
                                 g3Right = patch.g3Right,
-                                g4Up = patch.g4Up,
-                                g4Down = patch.g4Down,
-                                g4Left = patch.g4Left,
-                                g4Right = patch.g4Right,
                             )
                         },
                         onOpenSystemGestureSettings = { openSystemGestureSettings() },
@@ -347,7 +374,6 @@ class MainActivity : ComponentActivity() {
                         prefs = prefs,
                         engine = engine,
                         isDragging = isDragging,
-                        dragLocked = dragLocked,
                         hudMessage = hud,
                         systemConflictHint = conflictHint,
                         imeOpen = imeOpen,
@@ -355,8 +381,12 @@ class MainActivity : ComponentActivity() {
                         pendingFileOfferCount = fileState.pendingOfferCount,
                         bannerFileOffer = fileState.bannerOffer,
                         activeFileTransfer = fileState.activeTransfer,
-                        onOpenConnect = { showConnect = true },
+                        onOpenConnect = {
+                            cancelAppSwitcherIfActive()
+                            showConnect = true
+                        },
                         onOpenFileTransfer = {
+                            cancelAppSwitcherIfActive()
                             showFileTransfer = true
                             fileTransfer.refreshOffers()
                         },
@@ -365,51 +395,59 @@ class MainActivity : ComponentActivity() {
                             fileTransfer.downloadOffer(offerId)
                         },
                         onDismissBannerOffer = { fileTransfer.dismissBanner() },
-                        onOpenRemote = { showRemote = true },
-                        onOpenSettings = { showSettings = true },
-                        onOpenIme = { imeOpen = true },
+                        onOpenRemote = {
+                            cancelAppSwitcherIfActive()
+                            showRemote = true
+                        },
+                        onOpenSettings = {
+                            cancelAppSwitcherIfActive()
+                            showSettings = true
+                        },
+                        onOpenIme = {
+                            cancelAppSwitcherIfActive()
+                            imeOpen = true
+                        },
                         onCloseIme = { imeOpen = false },
                         onToggleLiveMode = { live -> store.updatePrefs { it.copy(imeLiveMode = live) } },
-                        onTapModifier = { mod, lock -> connection.tapModifier(mod, lock) },
+                        onTapModifier = { mod, lock ->
+                            cancelAppSwitcherIfActive()
+                            connection.tapModifier(mod, lock)
+                        },
                         onClickBarButton = { btn, down ->
-                            if (down) {
-                                performHaptic(if (btn == ProtocolV2.BTN_MIDDLE) HapticCue.MiddleClick else HapticCue.Tap)
-                            }
-                            connection.sendBinary(
-                                ProtocolV2.buttonFrame(
-                                    btn,
-                                    if (down) ProtocolV2.ACTION_DOWN else ProtocolV2.ACTION_UP,
-                                    0,
-                                ),
-                            )
-                            if (!down) connection.clearStickyModifiers()
-                        },
-                        onDragHoldDown = {
-                            performHaptic(HapticCue.DragStart)
-                            isDraggingState.value = true
-                            connection.sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_DOWN, 0))
-                        },
-                        onDragHoldUp = {
-                            performHaptic(HapticCue.DragEnd)
-                            isDraggingState.value = false
-                            connection.sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_UP, 0))
-                            connection.clearStickyModifiers()
-                        },
-                        onDragLockToggle = { lock ->
-                            if (lock) {
-                                dragLockedState.value = true
-                                engine.externalDragLocked = true
-                                isDraggingState.value = false
-                                showHud("拖拽已锁定（滑动后轻点释放）")
+                            if (down && connection.state.value.appSwitcherActive) {
+                                consumedSwitcherButtons.add(btn)
+                                performHaptic(HapticCue.Tap)
+                                if (btn == ProtocolV2.BTN_LEFT) {
+                                    connection.confirmAppSwitcher()
+                                } else {
+                                    connection.cancelAppSwitcher()
+                                }
+                            } else if (!down && consumedSwitcherButtons.remove(btn)) {
+                                // Swallow matching release after confirming/cancelling app switcher.
                             } else {
-                                releaseDragLock()
+                                if (down) {
+                                    performHaptic(if (btn == ProtocolV2.BTN_MIDDLE) HapticCue.MiddleClick else HapticCue.Tap)
+                                }
+                                connection.sendBinary(
+                                    ProtocolV2.buttonFrame(
+                                        btn,
+                                        if (down) ProtocolV2.ACTION_DOWN else ProtocolV2.ACTION_UP,
+                                        0,
+                                    ),
+                                )
+                                if (!down) connection.clearStickyModifiers()
                             }
                         },
                         onGestureBarSwipe = { dir ->
-                            val fingers = if (prefs.threeFingerDrag) 4 else 3
-                            connection.sendBinary(ProtocolV2.gestureFrame(fingers, dir))
+                            val action = gestureActionFor(connState.hostPrefs, dir)
                             performHaptic(HapticCue.ThreeFinger)
-                            showHud(gestureActionHudLabel(connState.hostPrefs, fingers, dir))
+                            if (action == "app_switcher") {
+                                connection.startAppSwitcher(forward = true, persistent = true)
+                            } else {
+                                cancelAppSwitcherIfActive()
+                                connection.sendBinary(ProtocolV2.gestureFrame(3, dir))
+                                showHud(gestureActionHudLabel(action))
+                            }
                         },
                         onStartAppSwitcher = {
                             performHaptic(HapticCue.ThreeFinger)
@@ -417,7 +455,7 @@ class MainActivity : ComponentActivity() {
                         },
                         onEnableGestureBar = {
                             store.updatePrefs { it.copy(showGestureBar = true) }
-                            showHud("已开启防冲突手势栏")
+                            showHud("已开启横屏手势轨")
                         },
                         onOpenSystemGestureSettings = { openSystemGestureSettings() },
                         onDismissSystemConflict = { forever ->
@@ -436,19 +474,12 @@ class MainActivity : ComponentActivity() {
                         },
                         onPushAndPasteClipboard = {
                             val text = readAndroidClipboard()
+                            cancelAppSwitcherIfActive()
                             performHaptic(HapticCue.Tap)
                             connection.pushClipboard(text, paste = true)
                             if (text.isNotEmpty()) showHud("正在粘贴到电脑…")
                         },
                         onPullClipboard = { connection.pullClipboard() },
-                        onStepAppSwitcher = { forward ->
-                            performHaptic(HapticCue.Tap)
-                            connection.stepAppSwitcher(forward)
-                        },
-                        onConfirmAppSwitcher = {
-                            performHaptic(HapticCue.Tap)
-                            connection.confirmAppSwitcher()
-                        },
                         onCancelAppSwitcher = {
                             performHaptic(HapticCue.Tap)
                             connection.cancelAppSwitcher()
@@ -677,71 +708,58 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        releaseDragLock()
+        consumedSwitcherButtons.clear()
         engine.releaseAll()
         connection.onBackground()
     }
 
-    private fun releaseDragLock() {
-        val wasLocked = dragLockedState.value
-        dragLockedState.value = false
-        if (::engine.isInitialized) {
-            engine.externalDragLocked = false
-        }
-        if (wasLocked && ::connection.isInitialized) {
-            connection.sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_UP, 0))
-            connection.clearStickyModifiers()
-            performHaptic(HapticCue.DragEnd)
-            showHud("已释放拖拽")
+    private fun cancelAppSwitcherIfActive() {
+        if (::connection.isInitialized && connection.state.value.appSwitcherActive) {
+            connection.cancelAppSwitcher()
         }
     }
 
-    private fun gestureActionHudLabel(
+    private fun gestureActionFor(
         hp: io.palm.android.core.HostPrefsState,
-        fingers: Int,
         dir: Byte,
-    ): String {
-        val action = if (fingers == 4) {
-            when (dir) {
-                ProtocolV2.DIR_UP -> hp.g4Up
-                ProtocolV2.DIR_DOWN -> hp.g4Down
-                ProtocolV2.DIR_LEFT -> hp.g4Left
-                else -> hp.g4Right
-            }
-        } else {
-            when (dir) {
-                ProtocolV2.DIR_UP -> hp.g3Up
-                ProtocolV2.DIR_DOWN -> hp.g3Down
-                ProtocolV2.DIR_LEFT -> hp.g3Left
-                else -> hp.g3Right
-            }
-        }
-        return when (action) {
-            "mission_control" -> "调度中心"
-            "app_expose" -> "应用窗口"
-            "space_left" -> "左侧桌面"
-            "space_right" -> "右侧桌面"
-            "show_desktop" -> "显示桌面"
-            "screenshot" -> "区域截屏"
-            "lock_screen" -> "锁定屏幕"
-            "display_sleep" -> "关闭显示器"
-            else -> "桌面手势"
-        }
+    ): String = when (dir) {
+        ProtocolV2.DIR_UP -> hp.g3Up
+        ProtocolV2.DIR_DOWN -> hp.g3Down
+        ProtocolV2.DIR_LEFT -> hp.g3Left
+        else -> hp.g3Right
+    }
+
+    private fun gestureActionHudLabel(action: String): String = when (action) {
+        "mission_control" -> "调度中心"
+        "app_expose" -> "应用窗口"
+        "app_switcher" -> "交互式切应用"
+        "app_prev" -> "上一个应用"
+        "app_next" -> "下一个应用"
+        "space_left" -> "左侧桌面"
+        "space_right" -> "右侧桌面"
+        "page_back" -> "页面后退"
+        "page_forward" -> "页面前进"
+        "look_up" -> "查询与预览"
+        "show_desktop" -> "显示桌面"
+        "screenshot" -> "区域截屏"
+        "lock_screen" -> "锁定屏幕"
+        "display_sleep" -> "关闭显示器"
+        else -> "桌面手势"
     }
 
     private fun systemGestureHintForDevice(): String {
         val brand = "${Build.MANUFACTURER} ${Build.BRAND}".lowercase()
         return when {
             brand.contains("realme") || brand.contains("oppo") || brand.contains("oneplus") ->
-                "ColorOS / Realme UI 默认开启三指截屏与分屏。推荐直接使用下方「防冲突手势栏」，或在系统设置 → 其他设置/系统设置 → 截屏/分屏中关闭。"
+                "ColorOS / Realme UI 默认开启三指截屏与分屏，请在系统设置 → 其他设置/系统设置 → 截屏/分屏中关闭。"
             brand.contains("xiaomi") || brand.contains("redmi") || brand.contains("poco") ->
-                "MIUI / HyperOS 默认开启三指下滑截屏。推荐直接使用下方「防冲突手势栏」，或在系统设置 → 更多设置 → 快捷手势中关闭。"
+                "MIUI / HyperOS 默认开启三指下滑截屏，请在系统设置 → 更多设置 → 快捷手势中关闭。"
             brand.contains("vivo") || brand.contains("iqoo") ->
-                "OriginOS 默认开启三指截屏/分屏。推荐直接使用下方「防冲突手势栏」，或在系统设置 → 快捷与辅助 → 超级截屏中关闭。"
+                "OriginOS 默认开启三指截屏/分屏，请在系统设置 → 快捷与辅助 → 超级截屏中关闭。"
             brand.contains("huawei") || brand.contains("honor") ->
-                "系统默认开启三指下滑截屏。推荐直接使用下方「防冲突手势栏」，或在系统设置 → 辅助功能 → 快捷启动及手势中关闭。"
+                "系统默认开启三指下滑截屏，请在系统设置 → 辅助功能 → 快捷启动及手势中关闭。"
             else ->
-                "推荐直接使用下方单指「防冲突手势栏」（0 冲突），或在系统设置中关闭三指截屏/分屏。"
+                "请在手机系统设置中关闭三指截屏/分屏，以正常使用三指手势。"
         }
     }
 
@@ -1007,8 +1025,7 @@ class MainActivity : ComponentActivity() {
         options.tapAndDrag = p.tapAndDrag
         options.longPressDrag = p.longPressDrag
         options.longPressMs = p.longPressMs.toLong()
-        options.threeFingerMiddleClick = p.threeFingerMiddleClick
-        options.threeFingerDrag = p.threeFingerDrag
+        options.threeFingerTapAction = p.threeFingerTapAction
         options.pinchToZoom = p.pinchToZoom
     }
 

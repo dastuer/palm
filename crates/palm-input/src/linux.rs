@@ -540,8 +540,12 @@ mod x11 {
         fn gesture(&mut self, action: &str) -> anyhow::Result<()> {
             match action {
                 "mission_control" | "app_expose" => self.key_tap(Key::Cmd),
+                "app_prev" => self.key_combo(&[Key::Alt, Key::Shift, Key::Tab]),
+                "app_next" => self.key_combo(&[Key::Alt, Key::Tab]),
                 "space_left" => self.key_combo(&[Key::Ctrl, Key::Alt, Key::Left]),
                 "space_right" => self.key_combo(&[Key::Ctrl, Key::Alt, Key::Right]),
+                "page_back" => self.key_combo(&[Key::Alt, Key::Left]),
+                "page_forward" => self.key_combo(&[Key::Alt, Key::Right]),
                 "show_desktop" => self.key_combo(&[Key::Ctrl, Key::Alt, Key::Char('d')]),
                 "screenshot" => {
                     self.press_keysym(ks::PRINT, true)?;
@@ -549,7 +553,7 @@ mod x11 {
                 }
                 "lock_screen" => self.key_combo(&[Key::Cmd, Key::Char('l')]),
                 "display_sleep" => self.media(MediaAction::DisplaySleep),
-                "none" | "" => Ok(()),
+                "app_switcher" | "look_up" | "none" | "" => Ok(()),
                 other => {
                     tracing::debug!("ignoring unknown gesture action: {other}");
                     Ok(())
@@ -1190,8 +1194,12 @@ mod uinput {
         fn gesture(&mut self, action: &str) -> anyhow::Result<()> {
             match action {
                 "mission_control" | "app_expose" => self.key_tap(Key::Cmd),
+                "app_prev" => self.key_combo(&[Key::Alt, Key::Shift, Key::Tab]),
+                "app_next" => self.key_combo(&[Key::Alt, Key::Tab]),
                 "space_left" => self.key_combo(&[Key::Ctrl, Key::Alt, Key::Left]),
                 "space_right" => self.key_combo(&[Key::Ctrl, Key::Alt, Key::Right]),
+                "page_back" => self.key_combo(&[Key::Alt, Key::Left]),
+                "page_forward" => self.key_combo(&[Key::Alt, Key::Right]),
                 "show_desktop" => self.key_combo(&[Key::Ctrl, Key::Alt, Key::Char('d')]),
                 "screenshot" => {
                     self.emit(EV_KEY, kc::SYSRQ, 1)?;
@@ -1201,7 +1209,7 @@ mod uinput {
                 }
                 "lock_screen" => self.key_combo(&[Key::Cmd, Key::Char('l')]),
                 "display_sleep" => self.media(MediaAction::DisplaySleep),
-                "none" | "" => Ok(()),
+                "app_switcher" | "look_up" | "none" | "" => Ok(()),
                 other => {
                     tracing::debug!("ignoring unknown gesture action: {other}");
                     Ok(())

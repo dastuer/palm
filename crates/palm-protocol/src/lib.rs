@@ -135,7 +135,7 @@ pub enum PointerEvent {
         phase: ScrollPhase,
         delta_permille: i16,
     },
-    /// Multi-finger directional swipe gesture (3 or 4 fingers).
+    /// Three-finger directional swipe gesture.
     Gesture { fingers: u8, dir: GestureDir },
 }
 
@@ -256,10 +256,6 @@ pub struct HostPrefs {
     pub g3_down: String,
     pub g3_left: String,
     pub g3_right: String,
-    pub g4_up: String,
-    pub g4_down: String,
-    pub g4_left: String,
-    pub g4_right: String,
 }
 
 impl Default for HostPrefs {
@@ -268,12 +264,8 @@ impl Default for HostPrefs {
             natural_scroll: true,
             g3_up: "mission_control".into(),
             g3_down: "app_expose".into(),
-            g3_left: "space_left".into(),
-            g3_right: "space_right".into(),
-            g4_up: "mission_control".into(),
-            g4_down: "app_expose".into(),
-            g4_left: "space_left".into(),
-            g4_right: "space_right".into(),
+            g3_left: "app_prev".into(),
+            g3_right: "app_next".into(),
         }
     }
 }
@@ -387,14 +379,6 @@ pub enum ClientMessage {
         g3_left: Option<String>,
         #[serde(default)]
         g3_right: Option<String>,
-        #[serde(default)]
-        g4_up: Option<String>,
-        #[serde(default)]
-        g4_down: Option<String>,
-        #[serde(default)]
-        g4_left: Option<String>,
-        #[serde(default)]
-        g4_right: Option<String>,
     },
     Ping {
         ts: u64,
@@ -788,14 +772,29 @@ mod tests {
         let u_json = serde_json::to_string(&open_url).unwrap();
         assert_eq!(serde_json::from_str::<ClientMessage>(&u_json).unwrap(), open_url);
 
-        // Backwards compatibility: old HostPrefs without g4_* fills defaults.
+        // Backwards compatibility: legacy HostPrefs/UpdatePrefs containing removed g4_* fields ignore them cleanly.
         let legacy_prefs: HostPrefs = serde_json::from_str(
-            r#"{"natural_scroll":false,"g3_up":"none","g3_down":"none","g3_left":"none","g3_right":"none"}"#,
+            r#"{"natural_scroll":false,"g3_up":"none","g3_down":"none","g3_left":"page_back","g4_up":"show_desktop","g4_right":"space_right"}"#,
         )
         .unwrap();
         assert!(!legacy_prefs.natural_scroll);
-        assert_eq!(legacy_prefs.g4_up, "mission_control");
-        assert_eq!(legacy_prefs.g4_right, "space_right");
+        assert_eq!(legacy_prefs.g3_left, "page_back");
+        assert_eq!(legacy_prefs.g3_right, "app_next");
+
+        let legacy_update: ClientMessage = serde_json::from_str(
+            r#"{"type":"update_prefs","g3_up":"show_desktop","g4_up":"lock_screen"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_update,
+            ClientMessage::UpdatePrefs {
+                natural_scroll: None,
+                g3_up: Some("show_desktop".into()),
+                g3_down: None,
+                g3_left: None,
+                g3_right: None,
+            }
+        );
 
         // File transfer signaling + PairOk backwards compatibility.
         let legacy_pair_ok: ServerMessage = serde_json::from_str(

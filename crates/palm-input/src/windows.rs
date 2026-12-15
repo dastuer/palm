@@ -459,8 +459,12 @@ impl InputBackend for WindowsBackend {
     fn gesture(&mut self, action: &str) -> anyhow::Result<()> {
         match action {
             "mission_control" | "app_expose" => self.key_combo(&[Key::Cmd, Key::Tab]),
+            "app_prev" => self.key_combo(&[Key::Alt, Key::Shift, Key::Tab]),
+            "app_next" => self.key_combo(&[Key::Alt, Key::Tab]),
             "space_left" => self.key_combo(&[Key::Ctrl, Key::Cmd, Key::Left]),
             "space_right" => self.key_combo(&[Key::Ctrl, Key::Cmd, Key::Right]),
+            "page_back" => self.key_combo(&[Key::Alt, Key::Left]),
+            "page_forward" => self.key_combo(&[Key::Alt, Key::Right]),
             "show_desktop" => self.key_combo(&[Key::Cmd, Key::Char('d')]),
             "screenshot" => self.key_combo(&[Key::Cmd, Key::Shift, Key::Char('s')]),
             "lock_screen" => {
@@ -470,7 +474,7 @@ impl InputBackend for WindowsBackend {
                 Ok(())
             }
             "display_sleep" => self.media(MediaAction::DisplaySleep),
-            "none" | "" => Ok(()),
+            "app_switcher" | "look_up" | "none" | "" => Ok(()),
             other => {
                 tracing::debug!("ignoring unknown gesture action: {other}");
                 Ok(())

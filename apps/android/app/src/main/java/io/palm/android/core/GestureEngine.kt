@@ -153,7 +153,7 @@ object GestureMath {
     }
 
     /**
-     * Classify a 3- or 4-finger swipe displacement into cardinal ProtocolV2 direction once threshold is crossed.
+     * Classify a 3-finger swipe displacement into cardinal ProtocolV2 direction once threshold is crossed.
      */
     fun classifySwipeDirection(dxDp: Float, dyDp: Float, thresholdDp: Float): Byte? {
         if (hypot(dxDp.toDouble(), dyDp.toDouble()) < thresholdDp) return null
@@ -196,25 +196,26 @@ class GestureEngine(
     private val onFirstTouch: () -> Unit = {},
     private val onSingleClickCompleted: () -> Unit = {},
     private val onSystemGestureConflict: (fingers: Int) -> Unit = {},
-    private val onReleaseExternalDrag: () -> Unit = {},
+    private val onThreeFingerLookUp: () -> Unit = {},
+    private val onThreeFingerOpenSwitcher: () -> Unit = {},
+    private val onThreeFingerSwipe: ((dir: Byte) -> Unit)? = null,
+    private val shouldThreeFingerOpenSwitcher: ((dir: Byte) -> Boolean)? = null,
+    private val shouldThreeFingerAppSwitch: ((dir: Byte) -> Boolean?)? = null,
+    private val onThreeFingerAppSwitchStart: (forward: Boolean) -> Unit = {},
+    private val onThreeFingerAppSwitchStep: (forward: Boolean) -> Unit = {},
+    private val onThreeFingerAppSwitchEnd: (cancel: Boolean) -> Unit = {},
+    private val isAppSwitcherActive: () -> Boolean = { false },
+    private val onAppSwitcherStep: (forward: Boolean) -> Unit = {},
+    private val onAppSwitcherEnd: (cancel: Boolean) -> Unit = {},
+    private val clockNanos: () -> Long = { System.nanoTime() },
+    private val postDelayed: ((Runnable, Long) -> Unit)? = null,
+    private val cancelDelayed: ((Runnable) -> Unit)? = null,
 ) {
     /**
      * Direct zero-allocation render hook for RawTouchpadView (bypasses Compose recomposition at 120Hz).
      */
     var onVisualFrame: ((count: Int, xs: FloatArray, ys: FloatArray, dragging: Boolean) -> Unit)? = null
 
-    /**
-     * Set to true when the user has engaged one-handed Drag Lock on the anti-conflict gesture bar.
-     */
-    var externalDragLocked: Boolean = false
-
-    /**
-     * Wall-clock ms of the last touchpad pointer movement (used by the gesture bar Drag chip to
-     * distinguish two-handed Hold-to-Drag from a quick one-handed Tap-to-Lock).
-     */
-    @Volatile
-    var lastPointerMoveWallMs: Long = 0L
-        private set
     data class Options(
         var sensitivity: Float = 1.0f,
         var scrollSpeed: Float = 1.0f,
@@ -223,8 +224,7 @@ class GestureEngine(
         var tapAndDrag: Boolean = true,
         var longPressDrag: Boolean = true,
         var longPressMs: Long = 420L,
-        var threeFingerMiddleClick: Boolean = true,
-        var threeFingerDrag: Boolean = false,
+        var threeFingerTapAction: ThreeFingerTapAction = ThreeFingerTapAction.LOOK_UP,
         var pinchToZoom: Boolean = true,
     )
 
@@ -238,7 +238,7 @@ class GestureEngine(
         DRAG,
         TWO_FINGER,
         THREE_FINGER,
-        FOUR_FINGER,
+        APP_SWITCHER,
         FREEZE,
     }
 
@@ -291,7 +291,7 @@ class GestureEngine(
     private var pinchAccPermille = 0f
     private val velocitySamples = ArrayDeque<VelocitySample>()
 
-    // Three-finger tracking (tap -> middle click, drag or directional swipe)
+    // Three-finger tracking (tap -> look up / middle click / app switcher, or directional swipe)
     private var threeAnchorX = 0f
     private var threeAnchorY = 0f
     private var threePrevX = 0f
@@ -299,12 +299,17 @@ class GestureEngine(
     private var threeStartSec = 0.0
     private var threeTotalMoveDp = 0f
     private var threeFired = false
-    private var threeDragActive = false
+    private var threeAppSwitchActive = false
+    private var threeAppSwitchAccX = 0f
 
-    // Four-finger tracking
-    private var fourAnchorX = 0f
-    private var fourAnchorY = 0f
-    private var fourFired = false
+    // Direct inline app-switcher tracking (no modal overlay)
+    private var switcherAccX = 0f
+    private var switcherMoved = false
+    private var switcherMaxFingers = 0
+    private var switcherTwoStartSec = 0.0
+    private var switcherCentroidX = 0f
+    private var switcherCentroidY = 0f
+    private var switcherTotalMoveDp = 0f
 
     // Inertia state (dp/sec)
     private var inertiaActive = false
@@ -314,34 +319,32 @@ class GestureEngine(
     private var inertiaRemY = 0f
     private var inertiaLastNanos = 0L
 
-    // Choreographer (inertia) & long-press timer
+    // Choreographer (inertia) & timers
     private var rafPosted = false
-    private val handler = Handler(Looper.getMainLooper())
+    private val handler: Handler by lazy { Handler(Looper.getMainLooper()) }
     private var longPressToken: Runnable? = null
 
-    private fun nowSec(): Double = System.nanoTime() / 1_000_000_000.0
+    private fun nowSec(): Double = clockNanos() / 1_000_000_000.0
+
+    private fun scheduleTimer(r: Runnable, delayMs: Long) {
+        val custom = postDelayed
+        if (custom != null) custom.invoke(r, delayMs) else handler.postDelayed(r, delayMs)
+    }
+
+    private fun removeTimer(r: Runnable) {
+        val custom = cancelDelayed
+        if (custom != null) custom.invoke(r) else handler.removeCallbacks(r)
+    }
 
     fun onTouchEvent(e: MotionEvent): Boolean {
         val d = density.coerceAtLeast(0.5f)
         when (e.actionMasked) {
             MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
-                if (!firstTouchNotified) {
-                    firstTouchNotified = true
-                    onFirstTouch()
-                }
                 val idx = e.actionIndex
-                val id = e.getPointerId(idx)
-                val rx = e.getX(idx)
-                val ry = e.getY(idx)
-                points[id] = Pt(rx / d, ry / d, rx, ry)
-                if (points.size > maxFingersInGesture) {
-                    maxFingersInGesture = points.size
-                }
-                lastMoveNanos = System.nanoTime()
-                onPointerDown(id)
+                handlePointerDown(e.getPointerId(idx), e.getX(idx), e.getY(idx))
+                return true
             }
             MotionEvent.ACTION_MOVE -> {
-                lastPointerMoveWallMs = System.currentTimeMillis()
                 val count = e.pointerCount
                 var mainDx = 0f
                 var mainDy = 0f
@@ -367,68 +370,121 @@ class GestureEngine(
                         }
                     }
                 }
-                val nowNanos = System.nanoTime()
-                val rawDt = (nowNanos - lastMoveNanos) / 1_000_000_000.0
-                lastMoveNanos = nowNanos
-                val dtSec = if (rawDt in 0.002..0.045) rawDt.toFloat() else 0.00833f
-                onPointerMoveImmediate(hasMainDelta, mainDx, mainDy, dtSec)
+                commitPointerMove(hasMainDelta, mainDx, mainDy)
+                emitVisualState()
+                return true
             }
             MotionEvent.ACTION_UP, MotionEvent.ACTION_POINTER_UP -> {
                 val idx = e.actionIndex
-                val id = e.getPointerId(idx)
-                val rx = e.getX(idx)
-                val ry = e.getY(idx)
-                val released = Pt(rx / d, ry / d, rx, ry)
-                val prev = points.remove(id)
-                if (prev != null && id == mainId && (state == State.MOVE || state == State.DRAG)) {
-                    val fdx = released.xDp - prev.xDp
-                    val fdy = released.yDp - prev.yDp
-                    if (abs(fdx) > 0.05f || abs(fdy) > 0.05f) {
-                        val nowNanos = System.nanoTime()
-                        val rawDt = (nowNanos - lastMoveNanos) / 1_000_000_000.0
-                        val dtSec = if (rawDt in 0.002..0.045) rawDt.toFloat() else 0.00833f
-                        emitMoveDelta(fdx, fdy, dtSec)
-                    }
-                }
-                onPointerUp(id, released, cancelled = false)
+                handlePointerUp(e.getPointerId(idx), e.getX(idx), e.getY(idx))
+                return true
             }
             MotionEvent.ACTION_CANCEL -> {
-                val cancelledFingers = max(maxFingersInGesture, points.size)
-                val wasMultiFinger = cancelledFingers >= 3 ||
-                    state == State.THREE_FINGER ||
-                    state == State.FOUR_FINGER
-                points.clear()
-                releaseAll()
-                if (wasMultiFinger) {
-                    onSystemGestureConflict(cancelledFingers.coerceAtLeast(3))
-                }
+                handleCancel()
+                return true
             }
         }
         emitVisualState()
         return true
     }
 
+    internal fun handlePointerDown(id: Int, rx: Float, ry: Float) {
+        val d = density.coerceAtLeast(0.5f)
+        if (!firstTouchNotified) {
+            firstTouchNotified = true
+            onFirstTouch()
+        }
+        points[id] = Pt(rx / d, ry / d, rx, ry)
+        if (points.size > maxFingersInGesture) {
+            maxFingersInGesture = points.size
+        }
+        lastMoveNanos = clockNanos()
+        onPointerDown(id)
+        emitVisualState()
+    }
+
+    internal fun handleBatchMove(ids: IntArray, xs: FloatArray, ys: FloatArray) {
+        val d = density.coerceAtLeast(0.5f)
+        var mainDx = 0f
+        var mainDy = 0f
+        var hasMainDelta = false
+        for (i in ids.indices) {
+            val id = ids[i]
+            val rx = xs[i]
+            val ry = ys[i]
+            val nx = rx / d
+            val ny = ry / d
+            val p = points[id]
+            if (p != null) {
+                val dx = nx - p.xDp
+                val dy = ny - p.yDp
+                p.xDp = nx
+                p.yDp = ny
+                p.rawX = rx
+                p.rawY = ry
+                if (id == mainId) {
+                    mainDx = dx
+                    mainDy = dy
+                    hasMainDelta = true
+                }
+            }
+        }
+        commitPointerMove(hasMainDelta, mainDx, mainDy)
+        emitVisualState()
+    }
+
+    private fun commitPointerMove(hasMainDelta: Boolean, mainDx: Float, mainDy: Float) {
+        val nowNanos = clockNanos()
+        val rawDt = (nowNanos - lastMoveNanos) / 1_000_000_000.0
+        lastMoveNanos = nowNanos
+        val dtSec = if (rawDt in 0.002..0.045) rawDt.toFloat() else 0.00833f
+        onPointerMoveImmediate(hasMainDelta, mainDx, mainDy, dtSec)
+    }
+
+    internal fun handlePointerUp(id: Int, rx: Float, ry: Float) {
+        val d = density.coerceAtLeast(0.5f)
+        val released = Pt(rx / d, ry / d, rx, ry)
+        val prev = points.remove(id)
+        if (prev != null && id == mainId && (state == State.MOVE || state == State.DRAG)) {
+            val fdx = released.xDp - prev.xDp
+            val fdy = released.yDp - prev.yDp
+            if (abs(fdx) > 0.05f || abs(fdy) > 0.05f) {
+                val nowNanos = clockNanos()
+                val rawDt = (nowNanos - lastMoveNanos) / 1_000_000_000.0
+                val dtSec = if (rawDt in 0.002..0.045) rawDt.toFloat() else 0.00833f
+                emitMoveDelta(fdx, fdy, dtSec)
+            }
+        }
+        onPointerUp(id, released, cancelled = false)
+        emitVisualState()
+    }
+
+    internal fun handleCancel() {
+        val cancelledFingers = max(maxFingersInGesture, points.size)
+        val wasMultiFinger = cancelledFingers >= 3 || state == State.THREE_FINGER
+        points.clear()
+        releaseAll()
+        if (wasMultiFinger) {
+            onSystemGestureConflict(cancelledFingers.coerceAtLeast(3))
+        }
+    }
+
     fun releaseAll() {
         cancelLongPress()
+        finishThreeFingerAppSwitch(cancel = true)
         cancelInertia(sendCancelFrame = inertiaActive)
         if (rafPosted) {
             Choreographer.getInstance().removeFrameCallback(frameCb)
             rafPosted = false
         }
-        if (state == State.DRAG || (state == State.THREE_FINGER && threeDragActive)) {
+        if (state == State.DRAG) {
             sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_UP, 0))
             onDragChanged(false)
         }
-        threeDragActive = false
         threeFired = false
-        fourFired = false
         maxFingersInGesture = 0
         if (state == State.TWO_FINGER) {
-            if (twoPinchLocked) {
-                sendBinary(ProtocolV2.pinchFrame(ScrollPhase.Cancelled, 0))
-            } else if (twoScrollStarted) {
-                sendBinary(ProtocolV2.scrollFrame(ScrollPhase.Cancelled, 0f, 0f))
-            }
+            cancelActiveTwoFinger()
         }
         points.clear()
         moveRemX = 0f
@@ -450,11 +506,31 @@ class GestureEngine(
         }
 
         val count = points.size
-        if (count > 4) return
-
         val now = nowSec()
         when (state) {
             State.IDLE -> {
+                if (isAppSwitcherActive()) {
+                    val pt = points[pointerId] ?: return
+                    state = State.APP_SWITCHER
+                    mainId = pointerId
+                    mainAnchorX = pt.xDp
+                    mainAnchorY = pt.yDp
+                    downTimeSec = now
+                    switcherAccX = 0f
+                    switcherMoved = false
+                    switcherMaxFingers = count
+                    switcherTwoStartSec = now
+                    switcherCentroidX = pt.xDp
+                    switcherCentroidY = pt.yDp
+                    switcherTotalMoveDp = 0f
+                    if (count >= 4) {
+                        state = State.FREEZE
+                    } else if (count == 3) {
+                        enterThreeFinger()
+                    }
+                    return
+                }
+                if (count > 3) return
                 val pt = points[pointerId] ?: return
                 state = State.PENDING
                 mainId = pointerId
@@ -479,19 +555,22 @@ class GestureEngine(
             State.PENDING, State.MOVE -> {
                 cancelLongPress()
                 when {
-                    count >= 4 -> enterFourFinger()
-                    count >= 3 -> enterThreeFinger()
-                    count >= 2 -> enterTwoFinger()
+                    count >= 4 -> {
+                        onMoveStop()
+                        tapDragCandidate = false
+                        state = State.FREEZE
+                    }
+                    count == 3 -> enterThreeFinger()
+                    count == 2 -> enterTwoFinger()
                 }
             }
             State.TWO_FINGER -> {
-                if (count >= 3) {
-                    if (twoPinchLocked) {
-                        sendBinary(ProtocolV2.pinchFrame(ScrollPhase.Cancelled, 0))
-                    } else {
-                        sendBinary(ProtocolV2.scrollFrame(ScrollPhase.Cancelled, 0f, 0f))
-                    }
-                    if (count >= 4) enterFourFinger() else enterThreeFinger()
+                if (count >= 4) {
+                    cancelActiveTwoFinger()
+                    state = State.FREEZE
+                } else if (count == 3) {
+                    cancelActiveTwoFinger()
+                    enterThreeFinger()
                 } else if (
                     count == 2 &&
                     !twoScrollStarted &&
@@ -502,8 +581,26 @@ class GestureEngine(
                 }
             }
             State.THREE_FINGER -> {
-                if (count >= 4 && !threeFired && !threeDragActive) {
-                    enterFourFinger()
+                if (count >= 4) {
+                    finishThreeFingerAppSwitch(cancel = false)
+                    state = State.FREEZE
+                }
+            }
+            State.APP_SWITCHER -> {
+                if (!isAppSwitcherActive()) {
+                    state = if (count == 0) State.IDLE else State.FREEZE
+                } else {
+                    if (count > switcherMaxFingers) switcherMaxFingers = count
+                    when {
+                        count >= 4 -> state = State.FREEZE
+                        count == 3 && !switcherMoved -> enterThreeFinger()
+                        count == 2 -> {
+                            switcherTwoStartSec = now
+                            val vals = points.values
+                            switcherCentroidX = vals.sumOf { it.xDp.toDouble() }.toFloat() / 2f
+                            switcherCentroidY = vals.sumOf { it.yDp.toDouble() }.toFloat() / 2f
+                        }
+                    }
                 }
             }
             else -> {}
@@ -548,7 +645,7 @@ class GestureEngine(
                 flushPendingTwoFinger()
             }
             State.THREE_FINGER -> updateThreeFinger(dtSec)
-            State.FOUR_FINGER -> updateFourFinger()
+            State.APP_SWITCHER -> updateAppSwitcher(hasMainDelta, dxDp, dyDp)
             else -> {}
         }
     }
@@ -562,22 +659,16 @@ class GestureEngine(
                 val target = if (pointerId == mainId) released else (points[mainId] ?: released)
                 val moved = hypot((target.xDp - mainAnchorX).toDouble(), (target.yDp - mainAnchorY).toDouble()).toFloat()
                 if (!cancelled && options.tapToClick && dt <= TAP_MAX_SEC && moved <= DEAD_ZONE_DP) {
-                    if (externalDragLocked) {
-                        // Single tap while one-handed Drag Lock is active cleanly drops the drag without an extra click.
-                        onReleaseExternalDrag()
-                        tapStreak = 0
-                    } else {
-                        val withinChain = (now - lastTapEndSec) <= MULTI_TAP_WINDOW_SEC &&
-                            hypot((target.xDp - lastTapX).toDouble(), (target.yDp - lastTapY).toDouble()) <= MULTI_TAP_RADIUS_DP
-                        tapStreak = if (withinChain) (tapStreak + 1).coerceAtMost(3) else 1
-                        lastTapEndSec = now
-                        lastTapX = target.xDp
-                        lastTapY = target.yDp
-                        // Send count=1 on first tap (zero delay!), count=2/3 handled natively by server clickState.
-                        sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_CLICK, 0))
-                        onHaptic(HapticCue.Tap)
-                        onSingleClickCompleted()
-                    }
+                    val withinChain = (now - lastTapEndSec) <= MULTI_TAP_WINDOW_SEC &&
+                        hypot((target.xDp - lastTapX).toDouble(), (target.yDp - lastTapY).toDouble()) <= MULTI_TAP_RADIUS_DP
+                    tapStreak = if (withinChain) (tapStreak + 1).coerceAtMost(3) else 1
+                    lastTapEndSec = now
+                    lastTapX = target.xDp
+                    lastTapY = target.yDp
+                    // Send count=1 on first tap (zero delay!), count=2/3 handled natively by server clickState.
+                    sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_CLICK, 0))
+                    onHaptic(HapticCue.Tap)
+                    onSingleClickCompleted()
                 } else {
                     tapStreak = 0
                 }
@@ -646,32 +737,65 @@ class GestureEngine(
                 }
             }
             State.THREE_FINGER -> {
-                if (threeDragActive) {
-                    // Release immediately on first finger lift to prevent centroid jump during staggered lift.
-                    threeDragActive = false
-                    onMoveStop()
-                    sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_UP, 0))
-                    onHaptic(HapticCue.DragEnd)
-                    onDragChanged(false)
+                if (threeAppSwitchActive) {
+                    finishThreeFingerAppSwitch(cancel = cancelled)
                     state = if (points.isEmpty()) State.IDLE else State.FREEZE
                 } else if (points.isEmpty()) {
-                    val wasMiddleTap = !cancelled &&
-                        options.threeFingerMiddleClick &&
+                    val wasThreeTap = !cancelled &&
                         !threeFired &&
                         (now - threeStartSec) <= THREE_TAP_MAX_SEC &&
                         threeTotalMoveDp <= THREE_TAP_DEAD_ZONE_DP
-                    if (wasMiddleTap) {
-                        sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_MIDDLE, ProtocolV2.ACTION_CLICK, 1))
-                        onHaptic(HapticCue.MiddleClick)
-                        onGestureHud("中键点击")
-                        onSingleClickCompleted()
+                    if (wasThreeTap) {
+                        when (options.threeFingerTapAction) {
+                            ThreeFingerTapAction.LOOK_UP -> if (!isAppSwitcherActive()) {
+                                onHaptic(HapticCue.Tap)
+                                onThreeFingerLookUp()
+                            }
+                            ThreeFingerTapAction.MIDDLE_CLICK -> if (!isAppSwitcherActive()) {
+                                sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_MIDDLE, ProtocolV2.ACTION_CLICK, 1))
+                                onHaptic(HapticCue.MiddleClick)
+                                onGestureHud("中键点击")
+                                onSingleClickCompleted()
+                            }
+                            ThreeFingerTapAction.APP_SWITCHER -> {
+                                onHaptic(HapticCue.ThreeFinger)
+                                onThreeFingerOpenSwitcher()
+                            }
+                            ThreeFingerTapAction.OFF -> {}
+                        }
                     }
                     state = State.IDLE
                 } else if (threeFired) {
                     state = State.FREEZE
                 }
             }
-            State.FOUR_FINGER, State.FREEZE -> {
+            State.APP_SWITCHER -> {
+                if (!isAppSwitcherActive()) {
+                    state = if (points.isEmpty()) State.IDLE else State.FREEZE
+                } else if (points.isEmpty()) {
+                    if (!cancelled && !switcherMoved) {
+                        val target = if (pointerId == mainId) released else (points[mainId] ?: released)
+                        if (switcherMaxFingers == 1) {
+                            val dt = now - downTimeSec
+                            val moved = hypot((target.xDp - mainAnchorX).toDouble(), (target.yDp - mainAnchorY).toDouble()).toFloat()
+                            if (dt <= SWITCHER_TAP_MAX_SEC && moved <= SWITCHER_TAP_DEAD_ZONE_DP) {
+                                onHaptic(HapticCue.Tap)
+                                onAppSwitcherEnd(false)
+                            }
+                        } else if (switcherMaxFingers == 2) {
+                            val dt = now - switcherTwoStartSec
+                            if (dt <= TWO_TAP_MAX_SEC && switcherTotalMoveDp <= SWITCHER_TAP_DEAD_ZONE_DP) {
+                                onHaptic(HapticCue.RightClick)
+                                onAppSwitcherEnd(true)
+                            }
+                        }
+                    }
+                    state = State.IDLE
+                } else if (pointerId == mainId) {
+                    mainId = points.keys.first()
+                }
+            }
+            State.FREEZE -> {
                 if (points.isEmpty()) state = State.IDLE
             }
             State.IDLE -> {}
@@ -710,6 +834,14 @@ class GestureEngine(
         velocitySamples.clear()
         velocitySamples.addLast(VelocitySample(twoStartSec, twoCenterX, twoCenterY))
         sendBinary(ProtocolV2.scrollFrame(ScrollPhase.MayBegin, 0f, 0f))
+    }
+
+    private fun cancelActiveTwoFinger() {
+        if (twoPinchLocked) {
+            sendBinary(ProtocolV2.pinchFrame(ScrollPhase.Cancelled, 0))
+        } else {
+            sendBinary(ProtocolV2.scrollFrame(ScrollPhase.Cancelled, 0f, 0f))
+        }
     }
 
     private fun updateTwoFinger() {
@@ -777,7 +909,8 @@ class GestureEngine(
         onMoveStop()
         state = State.THREE_FINGER
         threeFired = false
-        threeDragActive = false
+        threeAppSwitchActive = false
+        threeAppSwitchAccX = 0f
         threeTotalMoveDp = 0f
         threeStartSec = nowSec()
         val list = points.values
@@ -798,22 +931,17 @@ class GestureEngine(
         threePrevY = cy
         threeTotalMoveDp += hypot(stepDx.toDouble(), stepDy.toDouble()).toFloat()
 
-        if (options.threeFingerDrag) {
-            if (!threeDragActive) {
-                val distFromAnchor = hypot((cx - threeAnchorX).toDouble(), (cy - threeAnchorY).toDouble()).toFloat()
-                if (distFromAnchor >= THREE_DRAG_START_DP) {
-                    threeDragActive = true
-                    smoothedSpeedDpPerSec = 0f
-                    moveRemX = 0f
-                    moveRemY = 0f
-                    sendBinary(ProtocolV2.buttonFrame(ProtocolV2.BTN_LEFT, ProtocolV2.ACTION_DOWN, 0))
-                    onHaptic(HapticCue.DragStart)
-                    onDragChanged(true)
-                    onGestureHud("三指拖拽")
-                    emitMoveDelta((cx - threeAnchorX) * 0.5f, (cy - threeAnchorY) * 0.5f, dtSec)
-                }
-            } else {
-                emitMoveDelta(stepDx, stepDy, dtSec)
+        if (threeAppSwitchActive) {
+            threeAppSwitchAccX += stepDx
+            while (threeAppSwitchAccX >= THREE_APP_SWITCH_STEP_DP) {
+                threeAppSwitchAccX -= THREE_APP_SWITCH_STEP_DP
+                onHaptic(HapticCue.Tap)
+                onThreeFingerAppSwitchStep(true)
+            }
+            while (threeAppSwitchAccX <= -THREE_APP_SWITCH_STEP_DP) {
+                threeAppSwitchAccX += THREE_APP_SWITCH_STEP_DP
+                onHaptic(HapticCue.Tap)
+                onThreeFingerAppSwitchStep(false)
             }
             return
         }
@@ -823,44 +951,86 @@ class GestureEngine(
         val dy = cy - threeAnchorY
         val dir = GestureMath.classifySwipeDirection(dx, dy, THREE_FINGER_THRESH_DP) ?: return
         threeFired = true
-        val label = when (dir) {
-            ProtocolV2.DIR_RIGHT -> "三指右滑"
-            ProtocolV2.DIR_LEFT -> "三指左滑"
-            ProtocolV2.DIR_UP -> "三指上滑"
-            else -> "三指下滑"
+        if (shouldThreeFingerOpenSwitcher?.invoke(dir) == true) {
+            onHaptic(HapticCue.ThreeFinger)
+            onThreeFingerOpenSwitcher()
+            return
+        }
+        val appSwitchForward = if (dir == ProtocolV2.DIR_LEFT || dir == ProtocolV2.DIR_RIGHT) {
+            shouldThreeFingerAppSwitch?.invoke(dir)
+        } else {
+            null
+        }
+        if (appSwitchForward != null) {
+            threeAppSwitchActive = true
+            threeAppSwitchAccX = 0f
+            onHaptic(HapticCue.ThreeFinger)
+            onThreeFingerAppSwitchStart(appSwitchForward)
+            onGestureHud("切换应用")
+            return
+        }
+        if (isAppSwitcherActive()) {
+            onAppSwitcherEnd(true)
         }
         sendBinary(ProtocolV2.gestureFrame(3, dir))
         onHaptic(HapticCue.ThreeFinger)
-        onGestureHud(label)
-    }
-
-    private fun enterFourFinger() {
-        onMoveStop()
-        state = State.FOUR_FINGER
-        fourFired = false
-        val list = points.values
-        fourAnchorX = list.sumOf { it.xDp.toDouble() }.toFloat() / list.size
-        fourAnchorY = list.sumOf { it.yDp.toDouble() }.toFloat() / list.size
-    }
-
-    private fun updateFourFinger() {
-        if (fourFired || points.size < 4) return
-        val list = points.values
-        val cx = list.sumOf { it.xDp.toDouble() }.toFloat() / list.size
-        val cy = list.sumOf { it.yDp.toDouble() }.toFloat() / list.size
-        val dx = cx - fourAnchorX
-        val dy = cy - fourAnchorY
-        val dir = GestureMath.classifySwipeDirection(dx, dy, FOUR_FINGER_THRESH_DP) ?: return
-        fourFired = true
-        val label = when (dir) {
-            ProtocolV2.DIR_RIGHT -> "四指右滑"
-            ProtocolV2.DIR_LEFT -> "四指左滑"
-            ProtocolV2.DIR_UP -> "四指上滑"
-            else -> "四指下滑"
+        val swipeHook = onThreeFingerSwipe
+        if (swipeHook != null) {
+            swipeHook.invoke(dir)
+        } else {
+            val label = when (dir) {
+                ProtocolV2.DIR_RIGHT -> "三指右滑"
+                ProtocolV2.DIR_LEFT -> "三指左滑"
+                ProtocolV2.DIR_UP -> "三指上滑"
+                else -> "三指下滑"
+            }
+            onGestureHud(label)
         }
-        sendBinary(ProtocolV2.gestureFrame(4, dir))
-        onHaptic(HapticCue.ThreeFinger)
-        onGestureHud(label)
+    }
+
+    private fun finishThreeFingerAppSwitch(cancel: Boolean) {
+        if (!threeAppSwitchActive) return
+        threeAppSwitchActive = false
+        threeAppSwitchAccX = 0f
+        onThreeFingerAppSwitchEnd(cancel)
+    }
+
+    private fun updateAppSwitcher(hasMainDelta: Boolean, dxDp: Float, dyDp: Float) {
+        if (!isAppSwitcherActive()) {
+            state = if (points.isEmpty()) State.IDLE else State.FREEZE
+            return
+        }
+        if (points.size == 1 && hasMainDelta) {
+            val p = points[mainId] ?: return
+            val dist = hypot((p.xDp - mainAnchorX).toDouble(), (p.yDp - mainAnchorY).toDouble()).toFloat()
+            if (dist > SWITCHER_TAP_DEAD_ZONE_DP) {
+                switcherMoved = true
+            }
+            switcherTotalMoveDp += hypot(dxDp.toDouble(), dyDp.toDouble()).toFloat()
+            switcherAccX += dxDp
+            while (switcherAccX >= THREE_APP_SWITCH_STEP_DP) {
+                switcherAccX -= THREE_APP_SWITCH_STEP_DP
+                switcherMoved = true
+                onHaptic(HapticCue.Tap)
+                onAppSwitcherStep(true)
+            }
+            while (switcherAccX <= -THREE_APP_SWITCH_STEP_DP) {
+                switcherAccX += THREE_APP_SWITCH_STEP_DP
+                switcherMoved = true
+                onHaptic(HapticCue.Tap)
+                onAppSwitcherStep(false)
+            }
+        } else if (points.size == 2) {
+            val vals = points.values
+            val cx = vals.sumOf { it.xDp.toDouble() }.toFloat() / 2f
+            val cy = vals.sumOf { it.yDp.toDouble() }.toFloat() / 2f
+            switcherTotalMoveDp += hypot((cx - switcherCentroidX).toDouble(), (cy - switcherCentroidY).toDouble()).toFloat()
+            switcherCentroidX = cx
+            switcherCentroidY = cy
+            if (switcherTotalMoveDp > SWITCHER_TAP_DEAD_ZONE_DP) {
+                switcherMoved = true
+            }
+        }
     }
 
     private fun scheduleLongPress() {
@@ -876,11 +1046,11 @@ class GestureEngine(
             }
         }
         longPressToken = r
-        handler.postDelayed(r, options.longPressMs)
+        scheduleTimer(r, options.longPressMs)
     }
 
     private fun cancelLongPress() {
-        longPressToken?.let { handler.removeCallbacks(it) }
+        longPressToken?.let { removeTimer(it) }
         longPressToken = null
     }
 
@@ -988,7 +1158,7 @@ class GestureEngine(
         inertiaRemX = 0f
         inertiaRemY = 0f
         inertiaActive = true
-        inertiaLastNanos = System.nanoTime()
+        inertiaLastNanos = clockNanos()
         sendBinary(ProtocolV2.scrollFrame(ScrollPhase.MomentumBegin, 0f, 0f))
         ensureFrameLoop()
     }
@@ -1052,7 +1222,7 @@ class GestureEngine(
             n,
             visXs,
             visYs,
-            externalDragLocked || state == State.DRAG || (state == State.THREE_FINGER && threeDragActive),
+            state == State.DRAG,
         )
     }
 
@@ -1063,11 +1233,12 @@ class GestureEngine(
         private const val TWO_TAP_DEAD_ZONE_DP = 9f
         private const val THREE_TAP_MAX_SEC = 0.26
         private const val THREE_TAP_DEAD_ZONE_DP = 10f
-        private const val THREE_DRAG_START_DP = 7.5f
         private const val MULTI_TAP_WINDOW_SEC = 0.27
         private const val MULTI_TAP_RADIUS_DP = 18.0
         private const val THREE_FINGER_THRESH_DP = 34f
-        private const val FOUR_FINGER_THRESH_DP = 34f
+        internal const val THREE_APP_SWITCH_STEP_DP = 38f
+        private const val SWITCHER_TAP_MAX_SEC = 0.35
+        private const val SWITCHER_TAP_DEAD_ZONE_DP = 10f
         private const val SCROLL_BASE_GAIN = 1.65f
         private const val INERTIA_DECAY_60HZ = 0.942f
         private const val INERTIA_MIN_START_DP_PER_SEC = 85.0

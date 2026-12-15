@@ -1025,10 +1025,6 @@ async fn handle_control(
             g3_down,
             g3_left,
             g3_right,
-            g4_up,
-            g4_down,
-            g4_left,
-            g4_right,
         } => {
             {
                 let mut cfg = hub.cfg.write().unwrap();
@@ -1046,18 +1042,6 @@ async fn handle_control(
                 }
                 if let Some(v) = g3_right {
                     cfg.prefs.g3_right = v;
-                }
-                if let Some(v) = g4_up {
-                    cfg.prefs.g4_up = v;
-                }
-                if let Some(v) = g4_down {
-                    cfg.prefs.g4_down = v;
-                }
-                if let Some(v) = g4_left {
-                    cfg.prefs.g4_left = v;
-                }
-                if let Some(v) = g4_right {
-                    cfg.prefs.g4_right = v;
                 }
                 if let Err(e) = cfg.save(&hub.cfg_path) {
                     tracing::warn!("save prefs failed: {e}");
@@ -1540,20 +1524,18 @@ async fn handle_pointer(
                         GestureDir::Left => prefs.g3_left.clone(),
                         GestureDir::Right => prefs.g3_right.clone(),
                     },
-                    4 => match dir {
-                        GestureDir::Up => prefs.g4_up.clone(),
-                        GestureDir::Down => prefs.g4_down.clone(),
-                        GestureDir::Left => prefs.g4_left.clone(),
-                        GestureDir::Right => prefs.g4_right.clone(),
-                    },
                     _ => "none".into(),
                 }
             };
-            if action == "display_sleep" {
-                hub.suppress_pointer_for(DISPLAY_SLEEP_POINTER_COOLDOWN);
-                pacer.clear();
+            if action == "none" || action.is_empty() {
+                Ok(())
+            } else {
+                if action == "display_sleep" {
+                    hub.suppress_pointer_for(DISPLAY_SLEEP_POINTER_COOLDOWN);
+                    pacer.clear();
+                }
+                hub.backend.lock().await.gesture(&action)
             }
-            hub.backend.lock().await.gesture(&action)
         }
     };
 

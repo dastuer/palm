@@ -225,10 +225,6 @@ object ProtocolV2 {
         g3Down: String? = null,
         g3Left: String? = null,
         g3Right: String? = null,
-        g4Up: String? = null,
-        g4Down: String? = null,
-        g4Left: String? = null,
-        g4Right: String? = null,
     ): JSONObject = JSONObject().apply {
         put("type", "update_prefs")
         naturalScroll?.let { put("natural_scroll", it) }
@@ -236,10 +232,6 @@ object ProtocolV2 {
         g3Down?.let { put("g3_down", it) }
         g3Left?.let { put("g3_left", it) }
         g3Right?.let { put("g3_right", it) }
-        g4Up?.let { put("g4_up", it) }
-        g4Down?.let { put("g4_down", it) }
-        g4Left?.let { put("g4_left", it) }
-        g4Right?.let { put("g4_right", it) }
     }
 
     fun ping(tsMs: Long, rttMs: Int? = null): JSONObject =

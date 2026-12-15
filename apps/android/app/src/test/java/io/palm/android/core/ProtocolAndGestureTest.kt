@@ -413,11 +413,11 @@ class ProtocolAndGestureTest {
         assertEquals("open_url", openUrl.getString("type"))
         assertEquals("https://example.com", openUrl.getString("url"))
 
-        val prefs = ProtocolV2.updatePrefs(g4Up = "show_desktop", g4Right = "space_right")
+        val prefs = ProtocolV2.updatePrefs(g3Up = "show_desktop", g3Right = "page_forward")
         assertEquals("update_prefs", prefs.getString("type"))
-        assertEquals("show_desktop", prefs.getString("g4_up"))
-        assertEquals("space_right", prefs.getString("g4_right"))
-        assertTrue(!prefs.has("g3_up"))
+        assertEquals("show_desktop", prefs.getString("g3_up"))
+        assertEquals("page_forward", prefs.getString("g3_right"))
+        assertTrue(!prefs.has("g3_left"))
 
         val ack = ProtocolV2.fileAck("abc123", "downloaded")
         assertEquals("file_ack", ack.getString("type"))
@@ -435,5 +435,317 @@ class ProtocolAndGestureTest {
         assertEquals("2.0 KB", FileTransferManager.formatBytes(2048))
         assertEquals("1.5 MB", FileTransferManager.formatBytes(1572864))
         assertEquals("1.00 GB", FileTransferManager.formatBytes(1073741824))
+    }
+
+    private class FakeGestureHarness {
+        var nowMs: Long = 1_000L
+        private val timers = mutableListOf<Pair<Long, Runnable>>()
+        val frames = mutableListOf<ByteArray>()
+        val moves = mutableListOf<Pair<Int, Int>>()
+        val dragStates = mutableListOf<Boolean>()
+        val swipes = mutableListOf<Byte>()
+        val appSwitchEvents = mutableListOf<String>()
+        var appSwitchMapping: (Byte) -> Boolean? = { null }
+        var openSwitcherMapping: (Byte) -> Boolean = { false }
+        var lookUpCount = 0
+        var openSwitcherCount = 0
+        var switcherActive = false
+        var activateSwitcherOnOpen = false
+
+        val engine = GestureEngine(
+            sendBinary = { frames.add(it) },
+            sendMoveQ4 = { x, y -> moves.add(x to y) },
+            onHaptic = {},
+            onDragChanged = { dragStates.add(it) },
+            onThreeFingerLookUp = { lookUpCount++ },
+            onThreeFingerOpenSwitcher = {
+                openSwitcherCount++
+                if (activateSwitcherOnOpen) switcherActive = true
+            },
+            onThreeFingerSwipe = { swipes.add(it) },
+            shouldThreeFingerOpenSwitcher = { dir -> openSwitcherMapping(dir) },
+            shouldThreeFingerAppSwitch = { dir -> appSwitchMapping(dir) },
+            onThreeFingerAppSwitchStart = { fwd -> appSwitchEvents.add(if (fwd) "start+" else "start-") },
+            onThreeFingerAppSwitchStep = { fwd -> appSwitchEvents.add(if (fwd) "step+" else "step-") },
+            onThreeFingerAppSwitchEnd = { cancel ->
+                switcherActive = false
+                appSwitchEvents.add(if (cancel) "cancel" else "confirm")
+            },
+            isAppSwitcherActive = { switcherActive },
+            onAppSwitcherStep = { fwd -> appSwitchEvents.add(if (fwd) "inline+" else "inline-") },
+            onAppSwitcherEnd = { cancel ->
+                switcherActive = false
+                appSwitchEvents.add(if (cancel) "inline-cancel" else "inline-confirm")
+            },
+            clockNanos = { nowMs * 1_000_000L },
+            postDelayed = { r, delayMs ->
+                timers.removeAll { it.second === r }
+                timers.add((nowMs + delayMs) to r)
+            },
+            cancelDelayed = { r -> timers.removeAll { it.second === r } },
+        ).apply { density = 1f }
+
+        fun advanceMs(deltaMs: Long) {
+            val target = nowMs + deltaMs
+            while (true) {
+                val next = timers.filter { it.first <= target }.minByOrNull { it.first } ?: break
+                nowMs = next.first
+                timers.remove(next)
+                next.second.run()
+            }
+            nowMs = target
+        }
+
+        fun buttonEvents(): List<Triple<Byte, Byte, Byte>> =
+            frames.filter { it.isNotEmpty() && it[0] == ProtocolV2.FRAME_BUTTON }
+                .map { Triple(it[1], it[2], it[3]) }
+
+        fun gestureEvents(): List<Pair<Int, Byte>> =
+            frames.filter { it.isNotEmpty() && it[0] == ProtocolV2.FRAME_GESTURE }
+                .map { (it[1].toInt() and 0xFF) to it[2] }
+    }
+
+    @Test
+    fun threeFingerTapSupportsLookUpMiddleClickAppSwitcherAndOff() {
+        assertEquals(ThreeFingerTapAction.LOOK_UP, ThreeFingerTapAction.parse("look_up"))
+        assertEquals(ThreeFingerTapAction.MIDDLE_CLICK, ThreeFingerTapAction.parse("middle_click"))
+        assertEquals(ThreeFingerTapAction.APP_SWITCHER, ThreeFingerTapAction.parse("app_switcher"))
+        assertEquals(ThreeFingerTapAction.OFF, ThreeFingerTapAction.parse("off"))
+
+        fun doThreeTap(h: FakeGestureHarness) {
+            h.engine.handlePointerDown(1, 100f, 100f)
+            h.advanceMs(10)
+            h.engine.handlePointerDown(2, 130f, 100f)
+            h.advanceMs(10)
+            h.engine.handlePointerDown(3, 160f, 100f)
+            h.advanceMs(40)
+            h.engine.handlePointerUp(1, 101f, 100f)
+            h.advanceMs(10)
+            h.engine.handlePointerUp(2, 130f, 101f)
+            h.advanceMs(10)
+            h.engine.handlePointerUp(3, 160f, 100f)
+        }
+
+        val h = FakeGestureHarness()
+        h.engine.options.threeFingerTapAction = ThreeFingerTapAction.LOOK_UP
+        doThreeTap(h)
+        assertEquals(1, h.lookUpCount)
+        assertTrue(h.buttonEvents().isEmpty())
+
+        h.advanceMs(200)
+        h.engine.options.threeFingerTapAction = ThreeFingerTapAction.MIDDLE_CLICK
+        doThreeTap(h)
+        assertEquals(listOf(Triple(ProtocolV2.BTN_MIDDLE, ProtocolV2.ACTION_CLICK, 1.toByte())), h.buttonEvents())
+
+        h.frames.clear()
+        h.advanceMs(200)
+        h.engine.options.threeFingerTapAction = ThreeFingerTapAction.APP_SWITCHER
+        doThreeTap(h)
+        assertEquals(1, h.openSwitcherCount)
+        assertTrue(h.buttonEvents().isEmpty())
+
+        h.frames.clear()
+        h.advanceMs(200)
+        h.engine.options.threeFingerTapAction = ThreeFingerTapAction.OFF
+        doThreeTap(h)
+        assertEquals(1, h.lookUpCount)
+        assertEquals(1, h.openSwitcherCount)
+        assertTrue(h.buttonEvents().isEmpty())
+    }
+
+    @Test
+    fun fourFingerTouchIsIgnoredAndThreeFingerSwipeWorks() {
+        val h = FakeGestureHarness()
+
+        // 4 fingers down and swipe up -> no gesture frame emitted
+        h.engine.handlePointerDown(1, 100f, 200f)
+        h.engine.handlePointerDown(2, 130f, 200f)
+        h.engine.handlePointerDown(3, 160f, 200f)
+        h.engine.handlePointerDown(4, 190f, 200f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(1, 2, 3, 4), floatArrayOf(100f, 130f, 160f, 190f), floatArrayOf(120f, 120f, 120f, 120f))
+        h.advanceMs(16)
+        for (id in 1..4) h.engine.handlePointerUp(id, 100f + id * 30f, 120f)
+        assertTrue(h.gestureEvents().isEmpty())
+        assertEquals(0, h.lookUpCount)
+
+        // 3 fingers swipe left -> emits (3, DIR_LEFT)
+        h.advanceMs(200)
+        h.engine.handlePointerDown(1, 200f, 200f)
+        h.engine.handlePointerDown(2, 230f, 200f)
+        h.engine.handlePointerDown(3, 260f, 200f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(1, 2, 3), floatArrayOf(140f, 170f, 200f), floatArrayOf(200f, 200f, 200f))
+        for (id in 1..3) h.engine.handlePointerUp(id, 140f, 200f)
+        assertEquals(listOf(3 to ProtocolV2.DIR_LEFT), h.gestureEvents())
+        assertEquals(listOf(ProtocolV2.DIR_LEFT), h.swipes)
+
+        // 3 fingers swipe up mapped to interactive app switcher -> invokes callback without gesture frame,
+        // and subsequent handleCancel() from overlay mount leaves state clean
+        h.frames.clear()
+        h.swipes.clear()
+        h.openSwitcherMapping = { dir -> dir == ProtocolV2.DIR_UP }
+        h.advanceMs(200)
+        h.engine.handlePointerDown(1, 200f, 200f)
+        h.engine.handlePointerDown(2, 230f, 200f)
+        h.engine.handlePointerDown(3, 260f, 200f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(1, 2, 3), floatArrayOf(200f, 230f, 260f), floatArrayOf(140f, 140f, 140f))
+        h.engine.handleCancel()
+        assertEquals(1, h.openSwitcherCount)
+        assertTrue(h.gestureEvents().isEmpty())
+        assertTrue(h.swipes.isEmpty())
+        assertTrue(h.appSwitchEvents.isEmpty())
+    }
+
+    @Test
+    fun threeFingerHorizontalSwipeSupportsQuickAndContinuousAppSwitching() {
+        val h = FakeGestureHarness()
+        h.appSwitchMapping = { dir ->
+            when (dir) {
+                ProtocolV2.DIR_RIGHT -> true
+                ProtocolV2.DIR_LEFT -> false
+                else -> null
+            }
+        }
+
+        // 1. Swipe right -> hold & scrub right, then left -> lift confirms on first finger up
+        h.engine.handlePointerDown(1, 100f, 200f)
+        h.engine.handlePointerDown(2, 120f, 200f)
+        h.engine.handlePointerDown(3, 140f, 200f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(1, 2, 3), floatArrayOf(140f, 160f, 180f), floatArrayOf(200f, 200f, 200f))
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(1, 2, 3), floatArrayOf(180f, 200f, 220f), floatArrayOf(200f, 200f, 200f))
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(1, 2, 3), floatArrayOf(140f, 160f, 180f), floatArrayOf(200f, 200f, 200f))
+        h.engine.handlePointerUp(1, 140f, 200f)
+        assertEquals(listOf("start+", "step+", "step-", "confirm"), h.appSwitchEvents)
+        assertTrue(h.gestureEvents().isEmpty())
+        h.engine.handlePointerUp(2, 160f, 200f)
+        h.engine.handlePointerUp(3, 180f, 200f)
+
+        // 2. Quick swipe left and system cancel -> starts backward then cancels (never leaves modifier stuck)
+        h.appSwitchEvents.clear()
+        h.advanceMs(200)
+        h.engine.handlePointerDown(1, 200f, 200f)
+        h.engine.handlePointerDown(2, 220f, 200f)
+        h.engine.handlePointerDown(3, 240f, 200f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(1, 2, 3), floatArrayOf(160f, 180f, 200f), floatArrayOf(200f, 200f, 200f))
+        h.engine.handleCancel()
+        assertEquals(listOf("start-", "cancel"), h.appSwitchEvents)
+
+        // 3. Swipe up still sends normal 3-finger gesture frame (DIR_UP)
+        h.appSwitchEvents.clear()
+        h.advanceMs(200)
+        h.engine.handlePointerDown(1, 200f, 200f)
+        h.engine.handlePointerDown(2, 220f, 200f)
+        h.engine.handlePointerDown(3, 240f, 200f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(1, 2, 3), floatArrayOf(200f, 220f, 240f), floatArrayOf(150f, 150f, 150f))
+        for (id in 1..3) h.engine.handlePointerUp(id, 200f, 150f)
+        assertTrue(h.appSwitchEvents.isEmpty())
+        assertEquals(listOf(3 to ProtocolV2.DIR_UP), h.gestureEvents())
+    }
+
+    @Test
+    fun inlineAppSwitcherScrubsOnSingleFingerConfirmsOnTapAndCancelsOnTwoFingerTap() {
+        val h = FakeGestureHarness()
+        h.activateSwitcherOnOpen = true
+        h.openSwitcherMapping = { dir -> dir == ProtocolV2.DIR_DOWN }
+
+        // 1. 3-finger swipe down opens inline switcher; lifting all 3 fingers leaves it active
+        h.engine.handlePointerDown(1, 200f, 100f)
+        h.engine.handlePointerDown(2, 230f, 100f)
+        h.engine.handlePointerDown(3, 260f, 100f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(1, 2, 3), floatArrayOf(200f, 230f, 260f), floatArrayOf(160f, 160f, 160f))
+        for (id in 1..3) h.engine.handlePointerUp(id, 200f + id * 30f, 160f)
+        assertEquals(1, h.openSwitcherCount)
+        assertTrue(h.switcherActive)
+        assertTrue(h.appSwitchEvents.isEmpty())
+        assertTrue(h.gestureEvents().isEmpty())
+        assertTrue(h.moves.isEmpty())
+
+        // 2. Single-finger horizontal scrub steps without moving cursor or confirming on lift
+        h.advanceMs(100)
+        h.engine.handlePointerDown(4, 100f, 200f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(4), floatArrayOf(180f), floatArrayOf(200f))
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(4), floatArrayOf(136f), floatArrayOf(200f))
+        h.advanceMs(16)
+        h.engine.handlePointerUp(4, 136f, 200f)
+        assertEquals(listOf("inline+", "inline+", "inline-"), h.appSwitchEvents)
+        assertTrue(h.switcherActive)
+        assertTrue(h.moves.isEmpty())
+        assertTrue(h.buttonEvents().isEmpty())
+
+        // 3. Long hold without drag neither starts drag nor confirms on release
+        h.advanceMs(100)
+        h.engine.handlePointerDown(5, 150f, 200f)
+        h.advanceMs(500)
+        h.engine.handlePointerUp(5, 150f, 200f)
+        assertTrue(h.switcherActive)
+        assertTrue(h.buttonEvents().isEmpty())
+        assertTrue(h.dragStates.isEmpty())
+
+        // 4. Vertical drag > dead zone stays active without confirming
+        h.advanceMs(100)
+        h.engine.handlePointerDown(6, 150f, 200f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(6), floatArrayOf(150f), floatArrayOf(230f))
+        h.engine.handlePointerUp(6, 150f, 230f)
+        assertTrue(h.switcherActive)
+
+        // 5. Quick single-finger tap confirms and exits switcher without emitting left click
+        h.advanceMs(100)
+        h.engine.handlePointerDown(7, 150f, 200f)
+        h.advanceMs(40)
+        h.engine.handlePointerUp(7, 152f, 201f)
+        assertEquals(listOf("inline+", "inline+", "inline-", "inline-confirm"), h.appSwitchEvents)
+        assertTrue(!h.switcherActive)
+        assertTrue(h.buttonEvents().isEmpty())
+
+        // 6. Quick two-finger tap cancels switcher without emitting right click
+        h.switcherActive = true
+        h.appSwitchEvents.clear()
+        h.frames.clear()
+        h.advanceMs(100)
+        h.engine.handlePointerDown(8, 120f, 200f)
+        h.advanceMs(10)
+        h.engine.handlePointerDown(9, 160f, 200f)
+        h.advanceMs(30)
+        h.engine.handlePointerUp(8, 120f, 200f)
+        h.advanceMs(10)
+        h.engine.handlePointerUp(9, 160f, 200f)
+        assertEquals(listOf("inline-cancel"), h.appSwitchEvents)
+        assertTrue(!h.switcherActive)
+        assertTrue(h.frames.isEmpty())
+
+        // 7. While active, non-APP_SWITCHER 3-finger tap is ignored, and normal 3-finger swipe cancels first
+        h.switcherActive = true
+        h.appSwitchEvents.clear()
+        h.engine.options.threeFingerTapAction = ThreeFingerTapAction.LOOK_UP
+        h.advanceMs(100)
+        h.engine.handlePointerDown(10, 100f, 200f)
+        h.engine.handlePointerDown(11, 130f, 200f)
+        h.engine.handlePointerDown(12, 160f, 200f)
+        h.advanceMs(30)
+        for (id in 10..12) h.engine.handlePointerUp(id, 100f + (id - 10) * 30f, 200f)
+        assertEquals(0, h.lookUpCount)
+        assertTrue(h.switcherActive)
+
+        h.advanceMs(100)
+        h.engine.handlePointerDown(13, 200f, 200f)
+        h.engine.handlePointerDown(14, 230f, 200f)
+        h.engine.handlePointerDown(15, 260f, 200f)
+        h.advanceMs(16)
+        h.engine.handleBatchMove(intArrayOf(13, 14, 15), floatArrayOf(140f, 170f, 200f), floatArrayOf(200f, 200f, 200f))
+        for (id in 13..15) h.engine.handlePointerUp(id, 140f, 200f)
+        assertEquals(listOf("inline-cancel"), h.appSwitchEvents)
+        assertTrue(!h.switcherActive)
+        assertEquals(listOf(3 to ProtocolV2.DIR_LEFT), h.gestureEvents())
     }
 }

@@ -12,6 +12,23 @@ enum class ThemeMode { SYSTEM, DARK, LIGHT }
 
 enum class OrientationMode { AUTO, LANDSCAPE, PORTRAIT }
 
+enum class ThreeFingerTapAction(val id: String, val label: String) {
+    LOOK_UP("look_up", "查询与预览"),
+    MIDDLE_CLICK("middle_click", "中键点击"),
+    APP_SWITCHER("app_switcher", "交互式切应用"),
+    OFF("off", "关闭"),
+    ;
+
+    companion object {
+        fun parse(raw: String?): ThreeFingerTapAction = when (raw?.trim()?.lowercase()) {
+            "middle_click", "middle" -> MIDDLE_CLICK
+            "app_switcher", "switcher" -> APP_SWITCHER
+            "off", "none" -> OFF
+            else -> LOOK_UP
+        }
+    }
+}
+
 enum class UpdateChannel(val id: String, val label: String, val subtitle: String) {
     STABLE("stable", "稳定版", "仅推送正式发布的稳定版本（推荐）"),
     BETA("beta", "预览版", "包含最新 Beta / RC 预发布版本与正式版"),
@@ -42,8 +59,7 @@ data class AppPrefs(
     val tapAndDrag: Boolean = true,
     val longPressDrag: Boolean = true,
     val longPressMs: Int = 420,
-    val threeFingerMiddleClick: Boolean = true,
-    val threeFingerDrag: Boolean = false,
+    val threeFingerTapAction: ThreeFingerTapAction = ThreeFingerTapAction.LOOK_UP,
     val showGestureBar: Boolean = true,
     val pinchToZoom: Boolean = true,
     val showClickBar: Boolean = false,
@@ -93,8 +109,7 @@ class PrefsStore(context: Context) {
             .putBoolean("tap_drag", next.tapAndDrag)
             .putBoolean("lp_drag", next.longPressDrag)
             .putInt("lp_ms", next.longPressMs)
-            .putBoolean("three_mid_click", next.threeFingerMiddleClick)
-            .putBoolean("three_drag", next.threeFingerDrag)
+            .putString("three_tap_action", next.threeFingerTapAction.id)
             .putBoolean("gesture_bar", next.showGestureBar)
             .putBoolean("pinch_zoom", next.pinchToZoom)
             .putBoolean("click_bar", next.showClickBar)
@@ -162,8 +177,13 @@ class PrefsStore(context: Context) {
         tapAndDrag = sp.getBoolean("tap_drag", true),
         longPressDrag = sp.getBoolean("lp_drag", true),
         longPressMs = sp.getInt("lp_ms", 420),
-        threeFingerMiddleClick = sp.getBoolean("three_mid_click", true),
-        threeFingerDrag = sp.getBoolean("three_drag", false),
+        threeFingerTapAction = sp.getString("three_tap_action", null)?.let {
+            ThreeFingerTapAction.parse(it)
+        } ?: if (sp.contains("three_mid_click") && !sp.getBoolean("three_mid_click", true)) {
+            ThreeFingerTapAction.OFF
+        } else {
+            ThreeFingerTapAction.LOOK_UP
+        },
         showGestureBar = sp.getBoolean("gesture_bar", true),
         pinchToZoom = sp.getBoolean("pinch_zoom", true),
         showClickBar = sp.getBoolean("click_bar", false),

@@ -159,6 +159,7 @@ mod cg {
     pub const FLAG_CTRL: u64 = 1 << 18;
     pub const FLAG_ALT: u64 = 1 << 19;
     pub const FLAG_CMD: u64 = 1 << 20;
+    pub const FLAG_NUMPAD: u64 = 1 << 21;
     pub const FLAG_FN: u64 = 1 << 23;
 
     // CGScrollPhase values
@@ -326,6 +327,17 @@ fn modifier_flag(k: Key) -> Option<u64> {
         Key::Fn => cg::FLAG_FN,
         _ => return None,
     })
+}
+
+/// Inherent hardware modifier flags required by macOS WindowServer/symbolic hotkeys
+/// (e.g. Mission Control / Spaces `Ctrl+Arrow` expects `maskSecondaryFn | maskNumericPad`,
+/// and `F1`–`F12` / navigation keys expect `maskSecondaryFn`).
+fn inherent_key_flags(k: Key) -> u64 {
+    match k {
+        Key::Up | Key::Down | Key::Left | Key::Right => cg::FLAG_FN | cg::FLAG_NUMPAD,
+        Key::F(_) | Key::Home | Key::End | Key::PageUp | Key::PageDown | Key::Del => cg::FLAG_FN,
+        _ => 0,
+    }
 }
 
 /// IOKit hidsystem/ev_keymap.h NX_KEYTYPE_* constants.
@@ -851,13 +863,19 @@ impl InputBackend for MacBackend {
         match action {
             "mission_control" => self.key_combo(&[Key::Ctrl, Key::Up]),
             "app_expose" => self.key_combo(&[Key::Ctrl, Key::Down]),
+            "app_prev" => self.key_combo(&[Key::Cmd, Key::Shift, Key::Tab]),
+            "app_next" => self.key_combo(&[Key::Cmd, Key::Tab]),
             "space_left" => self.key_combo(&[Key::Ctrl, Key::Left]),
             "space_right" => self.key_combo(&[Key::Ctrl, Key::Right]),
+            "page_back" => self.key_combo(&[Key::Cmd, Key::Char('[')]),
+            "page_forward" => self.key_combo(&[Key::Cmd, Key::Char(']')]),
+            "look_up" => self.key_combo(&[Key::Ctrl, Key::Cmd, Key::Char('d')]),
             "show_desktop" => self.key_combo(&[Key::Fn, Key::F(11)]),
             "screenshot" => self.key_combo(&[Key::Cmd, Key::Shift, Key::Char('4')]),
             "lock_screen" => self.key_combo(&[Key::Ctrl, Key::Cmd, Key::Char('q')]),
             "display_sleep" => self.media(MediaAction::DisplaySleep),
-            "none" | "" => Ok(()),
+            // `app_switcher` is handled interactively on the client via held modifier + Tab.
+            "app_switcher" | "none" | "" => Ok(()),
             other => {
                 tracing::debug!("ignoring unknown gesture action: {other}");
                 Ok(())
@@ -898,11 +916,10 @@ impl InputBackend for MacBackend {
                     self.mod_flags &= !flag;
                 }
             }
-            let effective_flags = if needs_shift {
-                self.mod_flags | cg::FLAG_SHIFT
-            } else {
-                self.mod_flags
-            };
+            let mut effective_flags = self.mod_flags | inherent_key_flags(k);
+            if needs_shift {
+                effective_flags |= cg::FLAG_SHIFT;
+            }
             CGEventSetFlags(ev, effective_flags);
             CGEventPost(cg::HID_EVENT_TAP, ev);
             CFRelease(ev);
@@ -1665,6 +1682,12 @@ mod tests {
         assert_eq!(keycode_of(Key::Char('+')), Some((0x18, true)));
         assert_eq!(keycode_of(Key::Home), Some((0x73, false)));
         assert_eq!(keycode_of(Key::PageDown), Some((0x79, false)));
+        assert_eq!(inherent_key_flags(Key::Up), cg::FLAG_FN | cg::FLAG_NUMPAD);
+        assert_eq!(inherent_key_flags(Key::Left), cg::FLAG_FN | cg::FLAG_NUMPAD);
+        assert_eq!(inherent_key_flags(Key::F(11)), cg::FLAG_FN);
+        assert_eq!(inherent_key_flags(Key::Home), cg::FLAG_FN);
+        assert_eq!(inherent_key_flags(Key::Char('d')), 0);
+        assert_eq!(inherent_key_flags(Key::Ctrl), 0);
     }
 
     #[test]

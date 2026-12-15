@@ -210,7 +210,9 @@ pub trait InputBackend: Send {
     /// Two-finger pinch zoom (`delta_permille` = scale delta * 1000).
     fn pinch(&mut self, phase: ScrollPhase, delta_permille: i16) -> anyhow::Result<()>;
 
-    /// High-level desktop gesture (`mission_control`, `app_expose`, `space_left`, `space_right`, `lock_screen`, `screenshot`, `none`).
+    /// High-level desktop gesture (`mission_control`, `app_expose`, `app_switcher`, `app_prev`, `app_next`,
+    /// `space_left`, `space_right`, `page_back`, `page_forward`, `look_up`, `show_desktop`,
+    /// `screenshot`, `lock_screen`, `display_sleep`, `none`).
     fn gesture(&mut self, action: &str) -> anyhow::Result<()>;
 
     /// Synchronize held modifier state (applies to both keyboard AND mouse/scroll events).

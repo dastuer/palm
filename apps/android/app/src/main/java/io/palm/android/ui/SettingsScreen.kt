@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -23,9 +24,10 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,31 +43,63 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import io.palm.android.BuildConfig
 import io.palm.android.core.AppPrefs
 import io.palm.android.core.HostPrefsState
 import io.palm.android.core.OrientationMode
 import io.palm.android.core.ThemeMode
+import io.palm.android.core.ThreeFingerTapAction
 import io.palm.android.core.UpdateChannel
 import io.palm.android.core.UpdateUiState
 import io.palm.android.ui.theme.LocalPalmPalette
 import kotlin.math.roundToInt
 
-private val GESTURE_OPTIONS = listOf(
-    "mission_control" to "调度中心",
-    "app_expose" to "应用窗口 (Exposé)",
-    "space_left" to "切换到左侧桌面",
-    "space_right" to "切换到右侧桌面",
-    "show_desktop" to "显示桌面",
-    "screenshot" to "区域截屏",
-    "lock_screen" to "锁定屏幕",
-    "display_sleep" to "关闭显示器",
-    "none" to "无动作",
+private data class GestureOptionGroup(
+    val title: String,
+    val items: List<Pair<String, String>>,
 )
+
+private val GESTURE_OPTION_GROUPS = listOf(
+    GestureOptionGroup(
+        title = "窗口与应用",
+        items = listOf(
+            "mission_control" to "调度中心",
+            "app_expose" to "应用窗口",
+            "app_switcher" to "交互式切应用",
+            "app_prev" to "上一个应用",
+            "app_next" to "下一个应用",
+        ),
+    ),
+    GestureOptionGroup(
+        title = "桌面与浏览",
+        items = listOf(
+            "space_left" to "左侧桌面",
+            "space_right" to "右侧桌面",
+            "page_back" to "页面后退",
+            "page_forward" to "页面前进",
+        ),
+    ),
+    GestureOptionGroup(
+        title = "系统与效率",
+        items = listOf(
+            "look_up" to "查询与预览",
+            "show_desktop" to "显示桌面",
+            "screenshot" to "区域截屏",
+            "lock_screen" to "锁定屏幕",
+            "display_sleep" to "关闭显示器",
+        ),
+    ),
+)
+
+private val GESTURE_OPTION_LABELS: Map<String, String> =
+    GESTURE_OPTION_GROUPS.flatMap { it.items }.toMap() + ("none" to "无动作")
 
 data class HostPrefsPatch(
     val naturalScroll: Boolean? = null,
@@ -73,10 +107,6 @@ data class HostPrefsPatch(
     val g3Down: String? = null,
     val g3Left: String? = null,
     val g3Right: String? = null,
-    val g4Up: String? = null,
-    val g4Down: String? = null,
-    val g4Left: String? = null,
-    val g4Right: String? = null,
 )
 
 @Composable
@@ -201,24 +231,15 @@ fun SettingsScreen(
                 }
                 SettingsDivider()
                 SwitchRow(
-                    title = "防冲突单指手势栏（推荐）",
-                    subtitle = "触控板下方显示拖拽键、单指四向桌面轨与中键，彻底绕开安卓三指截屏/分屏",
+                    title = "横屏底栏手势轨",
+                    subtitle = "仅横屏生效：在底栏左右键之间显示单指四向手势轨（轻点打开交互式应用切换）",
                     checked = prefs.showGestureBar,
                     onChecked = { v -> onUpdatePrefs { it.copy(showGestureBar = v) } },
                 )
                 SettingsDivider()
-                SwitchRow(
-                    title = "三指轻点中键",
-                    subtitle = "三指轻点触发鼠标中键（部分机型需关闭系统三指手势）",
-                    checked = prefs.threeFingerMiddleClick,
-                    onChecked = { v -> onUpdatePrefs { it.copy(threeFingerMiddleClick = v) } },
-                )
-                SettingsDivider()
-                SwitchRow(
-                    title = "三指拖拽",
-                    subtitle = "三指直接拖动窗口（若触发系统截屏，建议改用防冲突手势栏的「拖拽」键）",
-                    checked = prefs.threeFingerDrag,
-                    onChecked = { v -> onUpdatePrefs { it.copy(threeFingerDrag = v) } },
+                ThreeFingerTapSelectorRow(
+                    selected = prefs.threeFingerTapAction,
+                    onSelect = { action -> onUpdatePrefs { it.copy(threeFingerTapAction = action) } },
                 )
                 SettingsDivider()
                 Row(
@@ -237,7 +258,7 @@ fun SettingsScreen(
                             fontWeight = FontWeight.Medium,
                         )
                         Text(
-                            "如需原生三指/四指触控，可前往手机系统设置关闭三指截屏与三指分屏",
+                            "如需原生三指触控，可前往手机系统设置关闭三指截屏与三指分屏",
                             fontSize = 12.sp,
                             color = p.textSecondary,
                         )
@@ -253,12 +274,8 @@ fun SettingsScreen(
                 )
                 SettingsDivider()
                 SwitchRow(
-                    title = if (prefs.showGestureBar) "显示底部左右键条" else "显示底部左/中/右键条",
-                    subtitle = if (prefs.showGestureBar) {
-                        "在触控板下方增加紧凑的左/右键按压条（中键已位于手势栏）"
-                    } else {
-                        "在触控板下方增加紧凑的左/中/右键按压条（支持按住拖拽）"
-                    },
+                    title = "显示底部左右键条",
+                    subtitle = "在触控板下方显示紧凑的左/右键按压条（支持按住拖拽；中键可在三指轻点中设置）",
                     checked = prefs.showClickBar,
                     onChecked = { v -> onUpdatePrefs { it.copy(showClickBar = v) } },
                 )
@@ -271,43 +288,21 @@ fun SettingsScreen(
                 )
             }
 
-            if (!prefs.threeFingerDrag) {
-                SettingsCard("三指手势（同步至电脑）") {
-                    GestureDropdownRow("三指上滑", hostPrefs.g3Up, isConnected) {
-                        onUpdateHostPrefs(HostPrefsPatch(g3Up = it))
-                    }
-                    SettingsDivider()
-                    GestureDropdownRow("三指下滑", hostPrefs.g3Down, isConnected) {
-                        onUpdateHostPrefs(HostPrefsPatch(g3Down = it))
-                    }
-                    SettingsDivider()
-                    GestureDropdownRow("三指左滑", hostPrefs.g3Left, isConnected) {
-                        onUpdateHostPrefs(HostPrefsPatch(g3Left = it))
-                    }
-                    SettingsDivider()
-                    GestureDropdownRow("三指右滑", hostPrefs.g3Right, isConnected) {
-                        onUpdateHostPrefs(HostPrefsPatch(g3Right = it))
-                    }
-                }
-            }
-
-            SettingsCard(
-                if (prefs.threeFingerDrag) "四指手势（已接管桌面手势，同步至电脑）" else "四指手势（同步至电脑）",
-            ) {
-                GestureDropdownRow("四指上滑", hostPrefs.g4Up, isConnected) {
-                    onUpdateHostPrefs(HostPrefsPatch(g4Up = it))
+            SettingsCard("三指手势（同步至电脑）") {
+                GestureDropdownRow("三指上滑", hostPrefs.g3Up, isConnected) {
+                    onUpdateHostPrefs(HostPrefsPatch(g3Up = it))
                 }
                 SettingsDivider()
-                GestureDropdownRow("四指下滑", hostPrefs.g4Down, isConnected) {
-                    onUpdateHostPrefs(HostPrefsPatch(g4Down = it))
+                GestureDropdownRow("三指下滑", hostPrefs.g3Down, isConnected) {
+                    onUpdateHostPrefs(HostPrefsPatch(g3Down = it))
                 }
                 SettingsDivider()
-                GestureDropdownRow("四指左滑", hostPrefs.g4Left, isConnected) {
-                    onUpdateHostPrefs(HostPrefsPatch(g4Left = it))
+                GestureDropdownRow("三指左滑", hostPrefs.g3Left, isConnected) {
+                    onUpdateHostPrefs(HostPrefsPatch(g3Left = it))
                 }
                 SettingsDivider()
-                GestureDropdownRow("四指右滑", hostPrefs.g4Right, isConnected) {
-                    onUpdateHostPrefs(HostPrefsPatch(g4Right = it))
+                GestureDropdownRow("三指右滑", hostPrefs.g3Right, isConnected) {
+                    onUpdateHostPrefs(HostPrefsPatch(g3Right = it))
                 }
             }
 
@@ -522,30 +517,213 @@ private fun GestureDropdownRow(
     onSelect: (String) -> Unit,
 ) {
     val p = LocalPalmPalette.current
-    var expanded by remember { mutableStateOf(false) }
-    val currentLabel = GESTURE_OPTIONS.firstOrNull { it.first == currentValue }?.second ?: "无动作"
+    var showPicker by remember { mutableStateOf(false) }
+    val currentLabel = GESTURE_OPTION_LABELS[currentValue] ?: "无动作"
 
-    Box {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = enabled) { showPicker = true }
+            .padding(vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween,
+    ) {
+        Text(title, fontSize = 15.sp, color = if (enabled) p.textPrimary else p.textMuted, fontWeight = FontWeight.Medium)
         Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable(enabled = enabled) { expanded = true }
-                .padding(vertical = 13.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(title, fontSize = 15.sp, color = if (enabled) p.textPrimary else p.textMuted, fontWeight = FontWeight.Medium)
             Text(currentLabel, fontSize = 13.5.sp, color = if (enabled) p.accent else p.textMuted)
+            Icon(
+                Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = if (enabled) p.textMuted else p.hairline,
+                modifier = Modifier.size(18.dp),
+            )
         }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
-            GESTURE_OPTIONS.forEach { (id, label) ->
-                DropdownMenuItem(
-                    text = { Text(label) },
-                    onClick = {
-                        expanded = false
-                        onSelect(id)
-                    },
+    }
+
+    if (showPicker) {
+        GestureActionPickerDialog(
+            title = title,
+            selectedId = currentValue,
+            onSelect = { id ->
+                showPicker = false
+                onSelect(id)
+            },
+            onDismiss = { showPicker = false },
+        )
+    }
+}
+
+@Composable
+private fun GestureActionPickerDialog(
+    title: String,
+    selectedId: String,
+    onSelect: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    val config = LocalConfiguration.current
+    val columns = if (config.screenWidthDp >= 520) 3 else 2
+    val maxDialogHeight = minOf((config.screenHeightDp * 0.86f).dp, 680.dp)
+    val shape = RoundedCornerShape(22.dp)
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.92f)
+                .widthIn(max = 520.dp)
+                .heightIn(max = maxDialogHeight)
+                .clip(shape)
+                .background(p.surface)
+                .border(1.dp, p.hairline, shape)
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Text(title, fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = p.textPrimary)
+                IconButton(onClick = onDismiss, modifier = Modifier.size(30.dp)) {
+                    Icon(
+                        Icons.Rounded.Close,
+                        contentDescription = "关闭",
+                        tint = p.textSecondary,
+                        modifier = Modifier.size(18.dp),
+                    )
+                }
+            }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(11.dp),
+            ) {
+                GESTURE_OPTION_GROUPS.forEach { group ->
+                    Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                        Text(
+                            group.title,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = p.textMuted,
+                            modifier = Modifier.padding(start = 2.dp),
+                        )
+                        group.items.chunked(columns).forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                rowItems.forEach { (id, label) ->
+                                    GestureOptionChip(
+                                        label = label,
+                                        selected = selectedId == id,
+                                        onClick = { onSelect(id) },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                repeat(columns - rowItems.size) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                }
+
+                GestureOptionChip(
+                    label = "无动作",
+                    selected = selectedId == "none" || selectedId.isEmpty(),
+                    onClick = { onSelect("none") },
+                    modifier = Modifier.fillMaxWidth(),
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GestureOptionChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val p = LocalPalmPalette.current
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .background(if (selected) p.accentSoft else p.surfaceElevated)
+            .border(
+                width = 1.dp,
+                color = if (selected) p.accent else p.hairline,
+                shape = RoundedCornerShape(10.dp),
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
+    ) {
+        if (selected) {
+            Icon(
+                Icons.Rounded.Check,
+                contentDescription = null,
+                tint = p.accent,
+                modifier = Modifier.size(14.dp),
+            )
+        }
+        Text(
+            label,
+            fontSize = 13.sp,
+            color = if (selected) p.accent else p.textPrimary,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+@Composable
+private fun ThreeFingerTapSelectorRow(
+    selected: ThreeFingerTapAction,
+    onSelect: (ThreeFingerTapAction) -> Unit,
+) {
+    val p = LocalPalmPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("三指轻点", fontSize = 15.sp, color = p.textPrimary, fontWeight = FontWeight.Medium)
+            Text(
+                "「查询与预览」仅支持 macOS（查词典 / 预览链接）",
+                fontSize = 12.sp,
+                color = p.textSecondary,
+            )
+        }
+        ThreeFingerTapAction.entries.chunked(2).forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                rowItems.forEach { action ->
+                    GestureOptionChip(
+                        label = action.label,
+                        selected = selected == action,
+                        onClick = { onSelect(action) },
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+                repeat(2 - rowItems.size) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
             }
         }
     }
