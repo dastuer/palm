@@ -47,9 +47,10 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
     VIRTUAL_KEY,
 };
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, HWND_BROADCAST, SC_MONITORPOWER, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SendNotifyMessageW,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNORMAL, SendNotifyMessageW,
     SetProcessDPIAware, WM_SYSCOMMAND,
 };
 
@@ -407,17 +408,21 @@ impl WindowsBackend {
     }
 
     fn send_abs_move(&self, x: f64, y: f64) {
-        let nx = if self.vw > 1 {
-            (((x - self.vx as f64).clamp(0.0, (self.vw - 1) as f64) * 65535.0)
-                / (self.vw - 1) as f64)
-                .round() as i32
+        // Windows maps [0, 65535] across [0, vw) via floor(nx * vw / 65536); using pixel-center
+        // (+0.5) * 65536 / vw prevents 1px edge and HiDPI multi-monitor rounding drift.
+        let nx = if self.vw > 0 {
+            let rel = (x - self.vx as f64).clamp(0.0, (self.vw - 1).max(0) as f64);
+            (((rel + 0.5) * 65536.0) / self.vw as f64)
+                .floor()
+                .clamp(0.0, 65535.0) as i32
         } else {
             0
         };
-        let ny = if self.vh > 1 {
-            (((y - self.vy as f64).clamp(0.0, (self.vh - 1) as f64) * 65535.0)
-                / (self.vh - 1) as f64)
-                .round() as i32
+        let ny = if self.vh > 0 {
+            let rel = (y - self.vy as f64).clamp(0.0, (self.vh - 1).max(0) as f64);
+            (((rel + 0.5) * 65536.0) / self.vh as f64)
+                .floor()
+                .clamp(0.0, 65535.0) as i32
         } else {
             0
         };
@@ -478,6 +483,19 @@ impl WindowsBackend {
             Key::Shift => self.held_mods.shift = down,
             _ => {}
         }
+    }
+
+    fn open_clipboard_with_retry() -> bool {
+        // Other apps (Clipboard History, RDP, Chrome) frequently lock the clipboard for a few ms.
+        for attempt in 0..5 {
+            if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+                return true;
+            }
+            if attempt < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        false
     }
 }
 
@@ -738,7 +756,7 @@ impl InputBackend for WindowsBackend {
 
     fn clipboard_get(&self) -> anyhow::Result<String> {
         unsafe {
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            if !Self::open_clipboard_with_retry() {
                 anyhow::bail!("OpenClipboard failed");
             }
             let result = (|| -> anyhow::Result<String> {
@@ -785,7 +803,7 @@ impl InputBackend for WindowsBackend {
             std::ptr::copy_nonoverlapping(units.as_ptr(), dst, units.len());
             let _ = GlobalUnlock(hmem);
 
-            if OpenClipboard(std::ptr::null_mut()) == 0 {
+            if !Self::open_clipboard_with_retry() {
                 let _ = GlobalFree(hmem);
                 anyhow::bail!("OpenClipboard failed");
             }
@@ -835,13 +853,22 @@ impl InputBackend for WindowsBackend {
 
     fn open_url(&self, url: &str) -> anyhow::Result<()> {
         let safe = crate::validate_http_url(url)?;
-        // Pass URL directly to url.dll without cmd.exe shell interpretation.
-        let status = std::process::Command::new("rundll32.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["url.dll,FileProtocolHandler", &safe])
-            .status()?;
-        if !status.success() {
-            anyhow::bail!("open url failed: {status}");
+        // Native ShellExecuteW opens default browser directly with zero helper process and handles
+        // query strings containing `&` / `%` reliably.
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = safe.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            ) as isize
+        };
+        if rc <= 32 {
+            anyhow::bail!("open url failed (ShellExecuteW code {rc})");
         }
         Ok(())
     }

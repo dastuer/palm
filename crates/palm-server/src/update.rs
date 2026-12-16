@@ -887,41 +887,59 @@ pub async fn download_and_apply_update(
 
             #[cfg(target_os = "windows")]
             {
-                let script_path = stage_dir.join("apply-update.cmd");
-                let args_joined = orig_args
+                let norm_exe = crate::desktop::normalize_local_path(&current_exe);
+                let norm_staged = crate::desktop::normalize_local_path(&staged_bin);
+                let norm_stage = crate::desktop::normalize_local_path(&stage_dir);
+                let backup_exe = PathBuf::from(format!("{}.bak", norm_exe.display()));
+
+                let script_path = norm_stage.join("apply-update.cmd");
+                let mut relaunch_args: Vec<String> = orig_args
+                    .into_iter()
+                    .filter(|a| a != "--wait-bind")
+                    .collect();
+                relaunch_args.push("--wait-bind".into());
+                let args_joined = relaunch_args
                     .iter()
                     .map(|a| format!("\"{}\"", a.replace('"', "\"\"")))
                     .collect::<Vec<_>>()
                     .join(" ");
-                let target_s = current_exe.to_string_lossy();
-                let staged_s = staged_bin.to_string_lossy();
-                let stage_s = stage_dir.to_string_lossy();
+
+                // Pass all paths via UTF-16 process environment variables (`PALM_UPD_*`) + `chcp 65001`
+                // so Chinese usernames, spaces, and special batch characters never break self-update.
+                // `ping -n 2 127.0.0.1` provides a real ~1s delay (works with redirected stdin).
                 let script = format!(
                     "@echo off\r\n\
+                     chcp 65001 >NUL\r\n\
                      setlocal\r\n\
-                     set \"TARGET={target_s}\"\r\n\
-                     set \"STAGED={staged_s}\"\r\n\
-                     set \"BACKUP={target_s}.bak\"\r\n\
-                     for /L %%i in (1,1,60) do (\r\n\
-                       tasklist /FI \"PID eq {pid}\" 2>NUL | find \"{pid}\" >NUL\r\n\
+                     for /L %%i in (1,1,20) do (\r\n\
+                       tasklist /NH /FI \"PID eq {pid}\" 2>NUL | findstr /R /C:\" {pid} \" >NUL\r\n\
                        if errorlevel 1 goto :swap\r\n\
-                       ping -n 1 -w 250 127.0.0.1 >NUL\r\n\
+                       ping -n 2 127.0.0.1 >NUL\r\n\
                      )\r\n\
                      :swap\r\n\
-                     if exist \"%BACKUP%\" del /F /Q \"%BACKUP%\" >NUL 2>&1\r\n\
-                     move /Y \"%TARGET%\" \"%BACKUP%\" >NUL 2>&1\r\n\
-                     copy /Y \"%STAGED%\" \"%TARGET%\" >NUL 2>&1\r\n\
+                     if exist \"%PALM_UPD_BACKUP%\" del /F /Q \"%PALM_UPD_BACKUP%\" >NUL 2>&1\r\n\
+                     for /L %%r in (1,1,5) do (\r\n\
+                       move /Y \"%PALM_UPD_TARGET%\" \"%PALM_UPD_BACKUP%\" >NUL 2>&1\r\n\
+                       if not errorlevel 1 goto :copy_new\r\n\
+                       ping -n 2 127.0.0.1 >NUL\r\n\
+                     )\r\n\
+                     :copy_new\r\n\
+                     copy /Y \"%PALM_UPD_STAGED%\" \"%PALM_UPD_TARGET%\" >NUL 2>&1\r\n\
                      if errorlevel 1 (\r\n\
-                       move /Y \"%BACKUP%\" \"%TARGET%\" >NUL 2>&1\r\n\
+                       if exist \"%PALM_UPD_BACKUP%\" move /Y \"%PALM_UPD_BACKUP%\" \"%PALM_UPD_TARGET%\" >NUL 2>&1\r\n\
                        exit /b 1\r\n\
                      )\r\n\
-                     del /F /Q \"%BACKUP%\" >NUL 2>&1\r\n\
-                     start \"\" \"%TARGET%\" {args_joined}\r\n\
-                     rmdir /S /Q \"{stage_s}\" >NUL 2>&1\r\n"
+                     del /F /Q \"%PALM_UPD_BACKUP%\" >NUL 2>&1\r\n\
+                     start \"\" \"%PALM_UPD_TARGET%\" {args_joined}\r\n\
+                     start \"\" /B cmd.exe /C \"ping -n 2 127.0.0.1 >NUL & rmdir /S /Q \"\"%PALM_UPD_STAGE%\"\" >NUL 2>&1\"\r\n"
                 );
                 std::fs::write(&script_path, script)?;
                 Command::new("cmd.exe")
                     .creation_flags(WIN_CREATE_NO_WINDOW | WIN_DETACHED_PROCESS)
+                    .env("PALM_UPD_TARGET", &norm_exe)
+                    .env("PALM_UPD_STAGED", &norm_staged)
+                    .env("PALM_UPD_BACKUP", &backup_exe)
+                    .env("PALM_UPD_STAGE", &norm_stage)
                     .args(["/C", &script_path.to_string_lossy()])
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())

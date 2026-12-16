@@ -27,7 +27,7 @@ Palm v2 从底层协议、安全模型、输入注入引擎到桌面/移动端�
 
 ### 原生 macOS 伴侣与 Windows / Linux 本地控制台
 - **macOS**：纯原生 SwiftUI `MenuBarExtra` 毛玻璃下拉卡片、自适应菜单栏图标、实时 SSE 状态刷新、App / 网页应急双二维码切换、访达共享扩展、开机自启与一键更新重启
-- **Windows / Linux**：内置 **仅监听 `127.0.0.1` + 256-bit 随机令牌** 的本地图形控制面板（SSE 实时状态、App / 网页应急双二维码、6 位码审批、设备吊销、拖拽/原生选择器文件互传、分组三指手势设置、开机自启、文件管理器右键共享与一键自动更新重启）；Windows 额外内置纯 Win32 原生系统托盘与气泡通知，Linux 支持 `notify-send` 桌面通知
+- **Windows / Linux**：内置 **仅监听 `127.0.0.1` + 256-bit 随机令牌** 的本地图形控制面板（SSE 实时状态、App / 网页应急双二维码、6 位码审批、设备吊销、拖拽/原生选择器文件互传、分组三指手势设置、开机自启、文件管理器右键共享与一键自动更新重启）；Windows 额外内置 **纯 Win32 系统托盘 + 原生 Edge WebView2 圆角浮窗**（无黑框、双击即开、自适应高度与系统深浅色、虚拟/VPN 网卡自动过滤、原生 Explorer 文件/目录选择器、气泡通知与托盘一键以管理员身份重启），Linux 支持 `notify-send` 桌面通知
 
 ### Web PWA v2（零安装应急版）
 - 直接内嵌打包进各平台 `palm-server` 二进制，无需额外安装 App，手机浏览器扫描桌面端「网页应急」二维码即可打开接近原生手感的触控板、可视 IME、快捷遥控、剪贴板与双向文件互传（一次性配对令牌安全隔离在 `#t=` URL 片段中，打开即从地址栏清除）
@@ -90,7 +90,7 @@ cargo run --release -p palm-server
 ./scripts/build-servers.sh
 ```
 
-- **Windows**：解压运行 `palm-server.exe`（自动常驻系统托盘，点击托盘或输入 `console` 打开本地图形控制面板；支持右键菜单「发送到手机 (Palm)」、开机自启动、Core Audio 音量/播放实时同步、DDC/CI + WMI 亮度调节与一键自更新重启；控制管理员权限窗口时请以管理员身份运行）。
+- **Windows**：解压双击运行 `palm-server.exe`（无控制台黑框、自动弹出原生 WebView2 圆角托盘浮窗，常驻系统托盘；开机自启时静默后台启动；自动过滤虚拟/VPN 网卡、支持右键菜单「发送到手机 (Palm)」、原生 Explorer 文件/目录选择器、Core Audio 音量/播放实时同步、DDC/CI + WMI 亮度调节、一键自更新重启与托盘右键「以管理员身份重启」；调试需要终端交互可加 `--terminal`）。
 - **Linux**：解压运行 `./palm-server`（Wayland 会话优先走 `/dev/uinput` 需加入 `input` 组，X11 会话走纯 Rust XTEST；支持本地图形控制面板、`notify-send` 通知、PipeWire/PulseAudio/`playerctl` 媒体同步、`brightnessctl` 亮度控制、XDG 自启动、Dolphin/Nautilus 右键发送与一键自更新重启）。
 - 终端支持 `console`（打开图形控制面板）、`y`/`n`（审批配对）、`qr`/`web`（App / 网页应急二维码）、`send <文件路径>`、`status`、`devices`、`revoke`、`pause`/`resume`、`autostart on|off`、`share on|off`、`update`/`upgrade`、`channel stable|beta` 指令；亦支持 `--open-console` / `--send` / `--install-share` / `--autostart on|off` / `--check-update` / `--apply-update` 参数。
 

@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicU32, Ordering, fence};
 
 use windows_sys::Win32::Foundation::{ERROR_SUCCESS, HWND, RECT};
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW,
+};
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW,
     RegQueryValueExW,
@@ -30,6 +32,7 @@ const IID_CTRL_COMPLETED: GUID = GUID::from_u128(0x6c4819f3_c9b7_4260_8127_c9f5b
 const IID_WEB_MSG_RECEIVED: GUID = GUID::from_u128(0x57213f19_00e6_49fa_8e07_898ea01ecbd2);
 const IID_NEW_WINDOW_REQ: GUID = GUID::from_u128(0xd4c185fe_c81c_4989_97af_2d3fa7ab5651);
 const IID_FOCUS_CHANGED: GUID = GUID::from_u128(0x05ea24bd_6452_4926_9014_4b82b498135d);
+const IID_PROCESS_FAILED: GUID = GUID::from_u128(0x79e0aea4_990b_42d9_aa1d_0fcc2e5bc7f1);
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -114,20 +117,21 @@ struct ICoreWebView2VTable {
     remove_script_dialog_opening: usize,
     add_permission_requested: usize,
     remove_permission_requested: usize,
-    add_process_failed: usize,
+    add_process_failed:
+        unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT,
     remove_process_failed: usize,
     add_script_to_execute_on_document_created: usize,
     remove_script_to_execute_on_document_created: usize,
     execute_script: usize,
     capture_preview: usize,
-    reload: usize,
+    reload: unsafe extern "system" fn(*mut c_void) -> HRESULT,
     post_web_message_as_json: usize,
-    post_web_message_as_string: usize,
+    post_web_message_as_string: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT,
     add_web_message_received:
         unsafe extern "system" fn(*mut c_void, *mut c_void, *mut i64) -> HRESULT,
     remove_web_message_received: usize,
     call_dev_tools_protocol_method: usize,
-    get_browser_process_id: usize,
+    get_browser_process_id: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
     get_can_go_back: usize,
     get_can_go_forward: usize,
     go_back: usize,
@@ -175,6 +179,12 @@ struct ICoreWebView2NewWindowRequestedEventArgsVTable {
     put_new_window: usize,
     get_new_window: usize,
     put_handled: unsafe extern "system" fn(*mut c_void, i32) -> HRESULT,
+}
+
+#[repr(C)]
+struct ICoreWebView2ProcessFailedEventArgsVTable {
+    base: IUnknownVTable,
+    get_process_failed_kind: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,
 }
 
 type CreateWebViewEnvInternalFn = unsafe extern "system" fn(
@@ -272,19 +282,20 @@ impl WebView2Instance {
         if self.controller.is_null() {
             return;
         }
+        // Matches console_ui.rs `body.popover` canvas and tray_win.rs `WM_PAINT` (#111318 / #F3F5F9).
         let color = if dark {
             WebView2Color {
                 a: 255,
-                r: 0x23,
-                g: 0x24,
-                b: 0x28,
+                r: 0x11,
+                g: 0x13,
+                b: 0x18,
             }
         } else {
             WebView2Color {
                 a: 255,
-                r: 0xF5,
+                r: 0xF3,
                 g: 0xF5,
-                b: 0xF7,
+                b: 0xF9,
             }
         };
         unsafe {
@@ -313,6 +324,42 @@ impl WebView2Instance {
             let _ = ((*vt).navigate)(self.webview, w.as_ptr());
         }
     }
+
+    pub fn post_web_message_string(&self, msg: &str) {
+        if self.webview.is_null() {
+            return;
+        }
+        let w = wide_nul(msg);
+        unsafe {
+            let vt = *(self.webview as *const *const ICoreWebView2VTable);
+            let _ = ((*vt).post_web_message_as_string)(self.webview, w.as_ptr());
+        }
+    }
+
+    pub fn reload(&self) {
+        if self.webview.is_null() {
+            return;
+        }
+        unsafe {
+            let vt = *(self.webview as *const *const ICoreWebView2VTable);
+            let _ = ((*vt).reload)(self.webview);
+        }
+    }
+
+    pub fn browser_process_id(&self) -> u32 {
+        if self.webview.is_null() {
+            return 0;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            let vt = *(self.webview as *const *const ICoreWebView2VTable);
+            if ((*vt).get_browser_process_id)(self.webview, &mut pid) == S_OK {
+                pid
+            } else {
+                0
+            }
+        }
+    }
 }
 
 impl Drop for WebView2Instance {
@@ -336,6 +383,7 @@ pub struct WebView2Callbacks {
     pub on_ready: Box<dyn FnOnce(Result<WebView2Instance, String>)>,
     pub on_web_message: Box<dyn Fn(String)>,
     pub on_lost_focus: Box<dyn Fn()>,
+    pub on_process_failed: Box<dyn Fn(u32)>,
 }
 
 // ---------------------------------------------------------------------------
@@ -554,6 +602,73 @@ unsafe extern "system" fn lost_focus_invoke(
     S_OK
 }
 
+#[repr(C)]
+struct ProcessFailedHandler {
+    vtable: &'static GenericHandlerVTable,
+    ref_count: AtomicU32,
+    callback: Box<dyn Fn(u32)>,
+}
+
+static PROCESS_FAILED_VTABLE: GenericHandlerVTable = GenericHandlerVTable {
+    base: IUnknownVTable {
+        query_interface: proc_fail_qi,
+        add_ref: proc_fail_add_ref,
+        release: proc_fail_release,
+    },
+    invoke: proc_fail_invoke,
+};
+
+unsafe extern "system" fn proc_fail_qi(
+    this: *mut c_void,
+    riid: *const GUID,
+    ppv: *mut *mut c_void,
+) -> HRESULT {
+    if riid.is_null() || ppv.is_null() {
+        return E_NOINTERFACE;
+    }
+    let id = unsafe { &*riid };
+    if guid_eq(id, &IID_IUNKNOWN) || guid_eq(id, &IID_PROCESS_FAILED) {
+        unsafe {
+            *ppv = this;
+            proc_fail_add_ref(this);
+        }
+        S_OK
+    } else {
+        unsafe { *ppv = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+}
+
+unsafe extern "system" fn proc_fail_add_ref(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const ProcessFailedHandler) };
+    obj.ref_count.fetch_add(1, Ordering::Relaxed) + 1
+}
+
+unsafe extern "system" fn proc_fail_release(this: *mut c_void) -> u32 {
+    let obj = unsafe { &*(this as *const ProcessFailedHandler) };
+    let prev = obj.ref_count.fetch_sub(1, Ordering::Release);
+    if prev == 1 {
+        fence(Ordering::Acquire);
+        unsafe { drop(Box::from_raw(this as *mut ProcessFailedHandler)) };
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn proc_fail_invoke(
+    this: *mut c_void,
+    _sender: isize,
+    args: *mut c_void,
+) -> HRESULT {
+    let obj = unsafe { &*(this as *const ProcessFailedHandler) };
+    let mut kind: u32 = 0;
+    if !args.is_null() {
+        let vt = unsafe { *(args as *const *const ICoreWebView2ProcessFailedEventArgsVTable) };
+        let _ = unsafe { ((*vt).get_process_failed_kind)(args, &mut kind) };
+    }
+    (obj.callback)(kind);
+    S_OK
+}
+
 struct InitPayload {
     parent_hwnd: HWND,
     initial_url: String,
@@ -692,6 +807,16 @@ unsafe extern "system" fn ctrl_done_invoke(
         let mut tok3: i64 = 0;
         let _ = ((*ctrl_vt).add_lost_focus)(controller, focus_handler, &mut tok3);
         com_release(focus_handler);
+
+        // Attach ProcessFailed handler so WebView2 renderer/browser crashes recover cleanly.
+        let fail_handler = Box::into_raw(Box::new(ProcessFailedHandler {
+            vtable: &PROCESS_FAILED_VTABLE,
+            ref_count: AtomicU32::new(1),
+            callback: payload.callbacks.on_process_failed,
+        })) as *mut c_void;
+        let mut tok4: i64 = 0;
+        let _ = ((*wv_vt).add_process_failed)(webview, fail_handler, &mut tok4);
+        com_release(fail_handler);
 
         let instance = WebView2Instance {
             controller,
@@ -952,7 +1077,14 @@ fn load_create_env_fn() -> Result<CreateWebViewEnvInternalFn, String> {
             return Err("未检测到系统 Edge WebView2 Runtime".into());
         };
         let dll_w = wide_nul(&dll_path.to_string_lossy());
-        let module = unsafe { LoadLibraryW(dll_w.as_ptr()) };
+        // Match official WebView2Loader: resolve sibling DLLs from the EdgeWebView directory first.
+        let module = unsafe {
+            LoadLibraryExW(
+                dll_w.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_WITH_ALTERED_SEARCH_PATH,
+            )
+        };
         if module.is_null() {
             return Err(format!("无法加载 {}", dll_path.display()));
         }

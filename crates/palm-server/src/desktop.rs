@@ -13,9 +13,20 @@ use std::process::{Command, Stdio};
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "windows")]
+use std::ffi::c_void;
+#[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_SUCCESS, HANDLE, HWND};
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+};
+#[cfg(target_os = "windows")]
+use windows_sys::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
@@ -23,15 +34,136 @@ use windows_sys::Win32::System::Registry::{
     RegSetValueExW,
 };
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+use windows_sys::Win32::System::Threading::{
+    CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken,
+};
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::Shell::{
+    ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems, ShellExecuteW,
+};
 #[cfg(target_os = "windows")]
-use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DestroyWindow, MB_ICONERROR, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND,
+    MessageBoxW, SW_SHOWNORMAL, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+#[cfg(target_os = "windows")]
+use windows_sys::core::{GUID, HRESULT};
 
 #[cfg(target_os = "windows")]
 fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Strip Windows extended-length verbatim prefix (`\\?\` / `\\?\UNC\`) when safe so paths
+/// work seamlessly with `ShellExecuteW`, `SHOpenFolderAndSelectItems`, `explorer.exe`, and UI display.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn strip_windows_verbatim_str(s: &str) -> String {
+    if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
+    if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        let bytes = stripped.as_bytes();
+        // Only strip standard drive paths (`C:\...`) under MAX_PATH; keep verbatim for >255-char paths.
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && (bytes[2] == b'\\' || bytes[2] == b'/')
+            && stripped.encode_utf16().count() < 255
+        {
+            return stripped.to_string();
+        }
+    }
+    s.to_string()
+}
+
+pub fn normalize_local_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(s) = path.to_str() {
+            return PathBuf::from(strip_windows_verbatim_str(s));
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Returns `true` if the current Windows process holds an elevated Administrator token.
+#[cfg(target_os = "windows")]
+pub fn is_elevated_windows() -> bool {
+    let mut token: HANDLE = std::ptr::null_mut();
+    unsafe {
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return false;
+        }
+        let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut ret_len: u32 = 0;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elev as *mut TOKEN_ELEVATION as *mut c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        );
+        let _ = CloseHandle(token);
+        ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+/// Relaunch the current `palm-server.exe` with UAC elevation (`runas`), passing `--wait-bind`
+/// so the elevated child waits cleanly for this instance to release its LAN port.
+#[cfg(target_os = "windows")]
+pub fn relaunch_as_admin() -> anyhow::Result<()> {
+    let exe = normalize_local_path(&std::env::current_exe()?);
+    let mut params: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| a != "--wait-bind" && a != "--headless")
+        .map(|a| {
+            if a.contains([' ', '\t', '"']) {
+                format!("\"{}\"", a.replace('"', "\\\""))
+            } else {
+                a
+            }
+        })
+        .collect();
+    params.push("--wait-bind".into());
+    if !params.iter().any(|a| a == "--open-console") {
+        params.push("--open-console".into());
+    }
+    let param_str = params.join(" ");
+
+    let op = wide_nul("runas");
+    let target = wide_nul(&exe.display().to_string());
+    let args_w = wide_nul(&param_str);
+    let rc = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            op.as_ptr(),
+            target.as_ptr(),
+            args_w.as_ptr(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        ) as isize
+    };
+    if rc <= 32 {
+        anyhow::bail!("未授予管理员权限或启动失败 (code {rc})");
+    }
+    Ok(())
+}
+
+/// Show a native Win32 message box (used when `--send` fails without an attached console).
+#[cfg(target_os = "windows")]
+pub fn show_windows_message(title: &str, body: &str, is_error: bool) {
+    let title_w = wide_nul(title);
+    let body_w = wide_nul(body);
+    let flags = MB_OK
+        | MB_SETFOREGROUND
+        | if is_error {
+            MB_ICONERROR
+        } else {
+            MB_ICONINFORMATION
+        };
+    unsafe {
+        let _ = MessageBoxW(std::ptr::null_mut(), body_w.as_ptr(), title_w.as_ptr(), flags);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -149,7 +281,7 @@ pub fn set_autostart(enabled: bool) -> anyhow::Result<()> {
                 anyhow::bail!("无法写入注册表启动项 (code {rc})");
             }
             let res = if enabled {
-                let exe = std::env::current_exe()?;
+                let exe = normalize_local_path(&std::env::current_exe()?);
                 let cmd = format!("\"{}\" --headless", exe.display());
                 let w = wide_nul(&cmd);
                 let bytes = std::slice::from_raw_parts(w.as_ptr() as *const u8, w.len() * 2);
@@ -289,7 +421,7 @@ pub fn install_share_entry() -> anyhow::Result<String> {
 
     #[cfg(target_os = "windows")]
     {
-        let exe = std::env::current_exe()?;
+        let exe = normalize_local_path(&std::env::current_exe()?);
         let label = "发送到手机 (Palm)";
         let icon = format!("\"{}\",0", exe.display());
         let cmd = format!("\"{}\" --send \"%1\"", exe.display());
@@ -507,13 +639,14 @@ pub fn open_url_in_browser(url: &str) -> anyhow::Result<()> {
 }
 
 pub fn open_path(path: &Path) -> anyhow::Result<()> {
-    if !path.exists() {
-        anyhow::bail!("路径不存在: {}", path.display());
+    let norm = normalize_local_path(path);
+    if !norm.exists() {
+        anyhow::bail!("路径不存在: {}", norm.display());
     }
     #[cfg(target_os = "windows")]
     {
         let op = wide_nul("open");
-        let target = wide_nul(&path.display().to_string());
+        let target = wide_nul(&norm.display().to_string());
         let rc = unsafe {
             ShellExecuteW(
                 std::ptr::null_mut(),
@@ -532,13 +665,13 @@ pub fn open_path(path: &Path) -> anyhow::Result<()> {
 
     #[cfg(target_os = "macos")]
     {
-        spawn_reaped(Command::new("open").arg(path))?;
+        spawn_reaped(Command::new("open").arg(&norm))?;
         return Ok(());
     }
 
     #[cfg(target_os = "linux")]
     {
-        spawn_reaped(Command::new("xdg-open").arg(path))?;
+        spawn_reaped(Command::new("xdg-open").arg(&norm))?;
         return Ok(());
     }
 
@@ -549,32 +682,66 @@ pub fn open_path(path: &Path) -> anyhow::Result<()> {
 }
 
 pub fn reveal_in_file_manager(path: &Path) -> anyhow::Result<()> {
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
+    let norm = normalize_local_path(path);
+    if !norm.exists() {
+        if let Some(parent) = norm.parent() {
             if parent.exists() {
                 return open_path(parent);
             }
         }
-        anyhow::bail!("文件不存在: {}", path.display());
+        anyhow::bail!("文件不存在: {}", norm.display());
     }
     #[cfg(target_os = "windows")]
     {
+        let target_str = norm.display().to_string();
+        let target_clone = target_str.clone();
+        // Run SHOpenFolderAndSelectItems on a clean STA thread so it reuses existing Explorer
+        // windows and handles spaces, commas, and Unicode paths reliably.
+        let native_ok = std::thread::Builder::new()
+            .name("palm-win-reveal".into())
+            .spawn(move || unsafe {
+                let hr_init = CoInitializeEx(
+                    std::ptr::null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                );
+                let w = wide_nul(&target_clone);
+                let pidl = ILCreateFromPathW(w.as_ptr());
+                let ok = if !pidl.is_null() {
+                    let hr = SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0);
+                    ILFree(pidl);
+                    hr >= 0
+                } else {
+                    false
+                };
+                if hr_init >= 0 {
+                    CoUninitialize();
+                }
+                ok
+            })
+            .ok()
+            .and_then(|h| h.join().ok())
+            .unwrap_or(false);
+        if native_ok {
+            return Ok(());
+        }
+        // Fallback: pass raw `/select,"<path>"` so explorer.exe parses spaces cleanly.
         let mut cmd = Command::new("explorer.exe");
+        let escaped = target_str.replace('"', "");
         cmd.creation_flags(CREATE_NO_WINDOW)
-            .arg(format!("/select,{}", path.display()));
+            .raw_arg(format!("/select,\"{escaped}\""));
         spawn_reaped(&mut cmd)?;
         return Ok(());
     }
 
     #[cfg(target_os = "macos")]
     {
-        spawn_reaped(Command::new("open").arg("-R").arg(path))?;
+        spawn_reaped(Command::new("open").arg("-R").arg(&norm))?;
         return Ok(());
     }
 
     #[cfg(target_os = "linux")]
     {
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical = std::fs::canonicalize(&norm).unwrap_or(norm);
         let file_uri = format!("file://{}", percent_encode_path(&canonical.to_string_lossy()));
         let shown = Command::new("dbus-send")
             .args([
@@ -605,40 +772,234 @@ pub fn reveal_in_file_manager(path: &Path) -> anyhow::Result<()> {
     }
 }
 
+#[cfg(target_os = "windows")]
+mod win_file_dialog {
+    use super::*;
+
+    const CLSID_FILE_OPEN_DIALOG: GUID =
+        GUID::from_u128(0xdc1c5a9c_e88a_4dde_a5a1_60f82a20aef7);
+    const IID_IFILE_OPEN_DIALOG: GUID =
+        GUID::from_u128(0xd57c7288_d4ad_4768_be02_9d969532d960);
+
+    const FOS_NOCHANGEDIR: u32 = 0x0000_0008;
+    const FOS_PICKFOLDERS: u32 = 0x0000_0020;
+    const FOS_FORCEFILESYSTEM: u32 = 0x0000_0040;
+    const FOS_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    const FOS_PATHMUSTEXIST: u32 = 0x0000_0800;
+    const FOS_FILEMUSTEXIST: u32 = 0x0000_1000;
+
+    const SIGDN_FILESYSPATH: i32 = 0x8005_8000u32 as i32;
+    const HRESULT_CANCELLED: HRESULT = 0x8007_04C7u32 as i32;
+
+    #[repr(C)]
+    struct IUnknownVTable {
+        query_interface: usize,
+        add_ref: usize,
+        release: unsafe extern "system" fn(*mut c_void) -> u32,
+    }
+
+    #[repr(C)]
+    struct IFileOpenDialogVTable {
+        base: IUnknownVTable,
+        show: unsafe extern "system" fn(*mut c_void, HWND) -> HRESULT, // 3
+        set_file_types: usize,                                         // 4
+        set_file_type_index: usize,                                    // 5
+        get_file_type_index: usize,                                    // 6
+        advise: usize,                                                 // 7
+        unadvise: usize,                                               // 8
+        set_options: unsafe extern "system" fn(*mut c_void, u32) -> HRESULT, // 9
+        get_options: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT, // 10
+        set_default_folder: usize,                                     // 11
+        set_folder: usize,                                             // 12
+        get_folder: usize,                                             // 13
+        get_current_selection: usize,                                  // 14
+        set_file_name: usize,                                          // 15
+        get_file_name: usize,                                          // 16
+        set_title: unsafe extern "system" fn(*mut c_void, *const u16) -> HRESULT, // 17
+        set_ok_button_label: usize,                                    // 18
+        set_file_name_label: usize,                                    // 19
+        get_result: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT, // 20
+        add_place: usize,                                              // 21
+        set_default_extension: usize,                                  // 22
+        close: usize,                                                  // 23
+        set_client_guid: usize,                                        // 24
+        clear_client_data: usize,                                      // 25
+        set_filter: usize,                                             // 26
+        get_results: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT, // 27
+        get_selected_items: usize,                                     // 28
+    }
+
+    #[repr(C)]
+    struct IShellItemVTable {
+        base: IUnknownVTable,
+        bind_to_handler: usize,                                                           // 3
+        get_parent: usize,                                                                // 4
+        get_display_name: unsafe extern "system" fn(*mut c_void, i32, *mut *mut u16) -> HRESULT, // 5
+        get_attributes: usize,                                                            // 6
+        compare: usize,                                                                   // 7
+    }
+
+    #[repr(C)]
+    struct IShellItemArrayVTable {
+        base: IUnknownVTable,
+        bind_to_handler: usize,                                                       // 3
+        get_property_store: usize,                                                    // 4
+        get_property_description_list: usize,                                         // 5
+        get_attributes: usize,                                                        // 6
+        get_count: unsafe extern "system" fn(*mut c_void, *mut u32) -> HRESULT,       // 7
+        get_item_at: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HRESULT, // 8
+        enum_items: usize,                                                            // 9
+    }
+
+    unsafe fn release(ptr: *mut c_void) {
+        if !ptr.is_null() {
+            let vt = unsafe { *(ptr as *const *const IUnknownVTable) };
+            unsafe { ((*vt).release)(ptr) };
+        }
+    }
+
+    unsafe fn shell_item_path(item: *mut c_void) -> Option<PathBuf> {
+        if item.is_null() {
+            return None;
+        }
+        let vt = unsafe { *(item as *const *const IShellItemVTable) };
+        let mut raw: *mut u16 = std::ptr::null_mut();
+        let hr = unsafe { ((*vt).get_display_name)(item, SIGDN_FILESYSPATH, &mut raw) };
+        if hr < 0 || raw.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while unsafe { *raw.add(len) } != 0 {
+            len += 1;
+        }
+        let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(raw, len) });
+        unsafe { CoTaskMemFree(raw as *const c_void) };
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(strip_windows_verbatim_str(&s)))
+        }
+    }
+
+    /// Open a native Windows Vista+ Explorer file/folder picker on a pristine STA thread with a
+    /// local invisible topmost owner window so it opens instantly (<20ms) above the tray popover.
+    pub fn open_dialog(title: &str, pick_folders: bool) -> anyhow::Result<Vec<PathBuf>> {
+        let title_owned = title.to_string();
+        std::thread::Builder::new()
+            .name("palm-win-dialog".into())
+            .spawn(move || unsafe {
+                let hr_init = CoInitializeEx(
+                    std::ptr::null(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                );
+                if hr_init < 0 {
+                    anyhow::bail!("初始化系统对话框 COM 失败 (hr=0x{:08x})", hr_init as u32);
+                }
+
+                // Invisible topmost owner on this same STA thread ensures the picker appears above
+                // the topmost tray popover with zero cross-thread modal deadlock risk.
+                let cls = wide_nul("STATIC");
+                let owner = CreateWindowExW(
+                    WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+                    cls.as_ptr(),
+                    std::ptr::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                );
+
+                let res = (|| -> anyhow::Result<Vec<PathBuf>> {
+                    let mut dlg: *mut c_void = std::ptr::null_mut();
+                    let hr = CoCreateInstance(
+                        &CLSID_FILE_OPEN_DIALOG,
+                        std::ptr::null_mut(),
+                        CLSCTX_INPROC_SERVER,
+                        &IID_IFILE_OPEN_DIALOG,
+                        &mut dlg,
+                    );
+                    if hr < 0 || dlg.is_null() {
+                        anyhow::bail!("创建系统文件选择器失败 (hr=0x{:08x})", hr as u32);
+                    }
+
+                    let vt = *(dlg as *const *const IFileOpenDialogVTable);
+                    let mut opts: u32 = 0;
+                    let _ = ((*vt).get_options)(dlg, &mut opts);
+                    opts |= FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR | FOS_PATHMUSTEXIST;
+                    if pick_folders {
+                        opts |= FOS_PICKFOLDERS;
+                    } else {
+                        opts |= FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST;
+                    }
+                    let _ = ((*vt).set_options)(dlg, opts);
+                    let title_w = wide_nul(&title_owned);
+                    let _ = ((*vt).set_title)(dlg, title_w.as_ptr());
+
+                    let hr_show = ((*vt).show)(dlg, owner);
+                    if hr_show == HRESULT_CANCELLED {
+                        release(dlg);
+                        return Ok(Vec::new());
+                    }
+                    if hr_show < 0 {
+                        release(dlg);
+                        anyhow::bail!("打开系统文件选择器失败 (hr=0x{:08x})", hr_show as u32);
+                    }
+
+                    let mut out = Vec::new();
+                    if pick_folders {
+                        let mut item: *mut c_void = std::ptr::null_mut();
+                        if ((*vt).get_result)(dlg, &mut item) >= 0 && !item.is_null() {
+                            if let Some(p) = shell_item_path(item) {
+                                out.push(p);
+                            }
+                            release(item);
+                        }
+                    } else {
+                        let mut arr: *mut c_void = std::ptr::null_mut();
+                        if ((*vt).get_results)(dlg, &mut arr) >= 0 && !arr.is_null() {
+                            let arr_vt = *(arr as *const *const IShellItemArrayVTable);
+                            let mut count: u32 = 0;
+                            if ((*arr_vt).get_count)(arr, &mut count) >= 0 {
+                                for idx in 0..count {
+                                    let mut item: *mut c_void = std::ptr::null_mut();
+                                    if ((*arr_vt).get_item_at)(arr, idx, &mut item) >= 0
+                                        && !item.is_null()
+                                    {
+                                        if let Some(p) = shell_item_path(item) {
+                                            out.push(p);
+                                        }
+                                        release(item);
+                                    }
+                                }
+                            }
+                            release(arr);
+                        }
+                    }
+                    release(dlg);
+                    Ok(out)
+                })();
+
+                if !owner.is_null() {
+                    let _ = DestroyWindow(owner);
+                }
+                CoUninitialize();
+                res
+            })
+            .map_err(|e| anyhow::anyhow!("启动文件选择器线程失败: {e}"))?
+            .join()
+            .map_err(|_| anyhow::anyhow!("文件选择器线程异常中止"))?
+    }
+}
+
 pub fn pick_files_native() -> anyhow::Result<Vec<PathBuf>> {
     #[cfg(target_os = "windows")]
     {
-        let script = "\
-            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-            Add-Type -AssemblyName System.Windows.Forms; \
-            $d = New-Object System.Windows.Forms.OpenFileDialog; \
-            $d.Title = '选择要发送到手机的文件 (Palm)'; \
-            $d.Multiselect = $true; \
-            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
-                $d.FileNames | ForEach-Object { Write-Output $_ } \
-            }";
-        let out = Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-STA",
-                "-Command",
-                script,
-            ])
-            .output()?;
-        if !out.status.success() {
-            anyhow::bail!("打开系统文件选择器失败");
-        }
-        let paths = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(PathBuf::from)
-            .collect();
-        return Ok(paths);
+        return win_file_dialog::open_dialog("选择要发送到手机的文件 (Palm)", false);
     }
 
     #[cfg(target_os = "linux")]
@@ -726,31 +1087,8 @@ pub fn pick_files_native() -> anyhow::Result<Vec<PathBuf>> {
 pub fn pick_folder_native() -> anyhow::Result<Option<PathBuf>> {
     #[cfg(target_os = "windows")]
     {
-        let script = "\
-            [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
-            Add-Type -AssemblyName System.Windows.Forms; \
-            $d = New-Object System.Windows.Forms.FolderBrowserDialog; \
-            $d.Description = '选择手机发来文件的保存目录 (Palm)'; \
-            if ($d.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { \
-                Write-Output $d.SelectedPath \
-            }";
-        let out = Command::new("powershell.exe")
-            .creation_flags(CREATE_NO_WINDOW)
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-WindowStyle",
-                "Hidden",
-                "-STA",
-                "-Command",
-                script,
-            ])
-            .output()?;
-        if !out.status.success() {
-            return Ok(None);
-        }
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return Ok(if s.is_empty() { None } else { Some(PathBuf::from(s)) });
+        let dirs = win_file_dialog::open_dialog("选择手机发来文件的保存目录 (Palm)", true)?;
+        return Ok(dirs.into_iter().next());
     }
 
     #[cfg(target_os = "linux")]
@@ -836,4 +1174,28 @@ fn percent_encode_path(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strip_windows_verbatim_handles_drive_unc_and_long_paths() {
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\C:\Users\张三\Desktop\a b.pdf"),
+            r"C:\Users\张三\Desktop\a b.pdf"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\UNC\nas\share\file.zip"),
+            r"\\nas\share\file.zip"
+        );
+        assert_eq!(
+            strip_windows_verbatim_str(r"C:\normal\path.txt"),
+            r"C:\normal\path.txt"
+        );
+        // Ultra-long path (>= 255 UTF-16 units) keeps \\?\ prefix intact.
+        let long = format!(r"\\?\C:\{}\file.txt", "a".repeat(260));
+        assert_eq!(strip_windows_verbatim_str(&long), long);
+    }
 }

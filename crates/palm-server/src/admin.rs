@@ -790,6 +790,18 @@ fn has_popover_query(query: &str) -> bool {
         .any(|pair| pair == "popover=1" || pair == "popover=true")
 }
 
+fn extract_theme_query(query: &str) -> Option<&'static str> {
+    for pair in query.split('&') {
+        if pair == "theme=dark" {
+            return Some("dark");
+        }
+        if pair == "theme=light" {
+            return Some("light");
+        }
+    }
+    None
+}
+
 fn has_valid_cookie(headers: &HeaderMap, expected: &str) -> bool {
     for val in headers.get_all(header::COOKIE) {
         let Ok(raw) = val.to_str() else { continue };
@@ -843,7 +855,11 @@ async fn loopback_auth_middleware(
             if let Some(tok) = extract_query_token(q) {
                 if ct_eq(tok.as_bytes(), auth.token.as_bytes()) {
                     let target = if has_popover_query(q) {
-                        "/?popover=1"
+                        match extract_theme_query(q) {
+                            Some("dark") => "/?popover=1&theme=dark",
+                            Some("light") => "/?popover=1&theme=light",
+                            _ => "/?popover=1",
+                        }
                     } else {
                         "/"
                     };

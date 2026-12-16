@@ -52,6 +52,7 @@ struct Args {
     terminal: bool,
     open_console: bool,
     no_tray: bool,
+    wait_bind: bool,
     check_update: bool,
     apply_update: bool,
     install_share: bool,
@@ -72,6 +73,7 @@ fn parse_args() -> Args {
         terminal: false,
         open_console: false,
         no_tray: false,
+        wait_bind: false,
         check_update: false,
         apply_update: false,
         install_share: false,
@@ -103,6 +105,7 @@ fn parse_args() -> Args {
             "--terminal" => args.terminal = true,
             "--open-console" => args.open_console = true,
             "--no-tray" => args.no_tray = true,
+            "--wait-bind" => args.wait_bind = true,
             "--check-update" => args.check_update = true,
             "--apply-update" => args.apply_update = true,
             "--install-share" => args.install_share = true,
@@ -172,23 +175,24 @@ fn parse_args() -> Args {
 }
 
 #[cfg(target_os = "windows")]
-fn attach_parent_console_if_needed() {
+fn attach_parent_console_if_needed() -> bool {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
         ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
     };
     unsafe {
         let h = GetStdHandle(STD_OUTPUT_HANDLE);
-        if h.is_null() || h == INVALID_HANDLE_VALUE {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        if !h.is_null() && h != INVALID_HANDLE_VALUE {
+            return true;
         }
+        AttachConsole(ATTACH_PARENT_PROCESS) != 0
     }
 }
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "windows")]
-    attach_parent_console_if_needed();
+    let has_console = attach_parent_console_if_needed();
 
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -253,6 +257,10 @@ async fn main() -> anyhow::Result<()> {
         .await;
         if let Err(e) = res {
             eprintln!("❌ 发送文件失败: {e}");
+            #[cfg(target_os = "windows")]
+            if !has_console {
+                desktop::show_windows_message("Palm 发送文件失败", &e.to_string(), true);
+            }
             std::process::exit(1);
         }
         return Ok(());
@@ -316,18 +324,33 @@ async fn main() -> anyhow::Result<()> {
     let hub = Hub::new(cfg.clone(), cfg_path.clone(), port, backend, mdns);
 
     // Bind public LAN TCP socket first so duplicate instances fail fast cleanly.
-    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
-        Ok(l) => l,
-        Err(e) => {
-            #[cfg(target_os = "windows")]
-            if e.kind() == std::io::ErrorKind::AddrInUse
-                && !args.no_tray
-                && tray_win::focus_existing_popover()
-            {
-                tracing::info!("existing Palm instance already running; raised tray popover");
-                return Ok(());
+    // During UAC admin handoff (`--wait-bind`), wait briefly for the previous process to exit.
+    let listener = {
+        let max_tries = if args.wait_bind { 30 } else { 1 };
+        let mut attempt = 0u32;
+        loop {
+            match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+                Ok(l) => break l,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::AddrInUse && attempt + 1 < max_tries =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err(e) => {
+                    #[cfg(target_os = "windows")]
+                    if e.kind() == std::io::ErrorKind::AddrInUse
+                        && !args.no_tray
+                        && tray_win::focus_existing_popover()
+                    {
+                        tracing::info!(
+                            "existing Palm instance already running; raised tray popover"
+                        );
+                        return Ok(());
+                    }
+                    return Err(e.into());
+                }
             }
-            return Err(e.into());
         }
     };
 
@@ -390,10 +413,13 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // 3) Native Windows system tray, floating WebView2 popover & balloon notifications
+    // 3) Native Windows system tray, floating WebView2 popover & balloon notifications.
+    //    Interactive double-click launches automatically pop open the tray card so Windows 11
+    //    users don't hunt for the icon inside the `^` overflow tray; `--headless` autostart stays silent.
     #[cfg(target_os = "windows")]
     if !args.no_tray {
-        tray_win::spawn_windows_tray(hub.clone(), args.open_console);
+        let open_popover_on_startup = args.open_console || (!args.headless && !args.terminal);
+        tray_win::spawn_windows_tray(hub.clone(), open_popover_on_startup);
     }
     #[cfg(not(target_os = "windows"))]
     let _ = args.no_tray;
@@ -505,6 +531,53 @@ async fn main() -> anyhow::Result<()> {
                     _ = interval.tick() => {
                         if hub_media.has_active.load(Ordering::Relaxed) {
                             hub_media.refresh_media_async().await;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // 6b) Network interface watcher: refreshes mDNS & admin IP list automatically when Wi-Fi
+    //     connects after login autostart, switches networks, or resumes from sleep.
+    {
+        let hub_net = hub.clone();
+        let mut shutdown_rx = hub.shutdown_tx.subscribe();
+        tokio::spawn(async move {
+            let mut last_ips: Vec<String> = crate::network::enumerate_lan_ips()
+                .into_iter()
+                .map(|x| x.ip)
+                .collect();
+            let mut interval = tokio::time::interval(Duration::from_secs(10));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate first tick (already initialized at startup).
+            interval.tick().await;
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.recv() => break,
+                    _ = interval.tick() => {
+                        let cur_ips = tokio::task::spawn_blocking(|| {
+                            crate::network::enumerate_lan_ips()
+                                .into_iter()
+                                .map(|x| x.ip)
+                                .collect::<Vec<String>>()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if cur_ips != last_ips {
+                            tracing::info!(old = ?last_ips, new = ?cur_ips, "LAN interfaces changed; refreshing mDNS");
+                            last_ips = cur_ips;
+                            let (id, name) = {
+                                let cfg = hub_net.cfg.read().unwrap();
+                                (cfg.server.id.clone(), cfg.server.name.clone())
+                            };
+                            if let Ok(mut mdns) = hub_net.mdns.lock()
+                                && let Some(handle) = mdns.as_mut()
+                                && let Err(e) = handle.update(&id, &name, hub_net.port, hub_net.os)
+                            {
+                                tracing::warn!("failed to refresh mDNS after network change: {e}");
+                            }
+                            hub_net.notify_admin();
                         }
                     }
                 }
@@ -1050,7 +1123,8 @@ async fn send_files_to_running_daemon(
     for p in files {
         let abs = std::fs::canonicalize(p)
             .map_err(|e| anyhow::anyhow!("无法访问文件 {}: {e}", p.display()))?;
-        abs_paths.push(abs.display().to_string());
+        let norm = desktop::normalize_local_path(&abs);
+        abs_paths.push(norm.display().to_string());
     }
     let body = serde_json::to_vec(&serde_json::json!({ "paths": abs_paths }))?;
 

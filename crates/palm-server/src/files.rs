@@ -127,7 +127,9 @@ impl FileStore {
         let mime = guess_mime_from_name(&name).to_string();
         let id = random_hex(8);
         let created_at = unix_now_secs();
-        let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let canonical = crate::desktop::normalize_local_path(
+            &std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()),
+        );
 
         let entry = TransferEntry {
             id: id.clone(),

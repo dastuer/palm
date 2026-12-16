@@ -93,6 +93,10 @@ fn is_virtual_name(raw: &str) -> bool {
         "v2ray",
         "xray",
         "nekobox",
+        "nekoray",
+        "tun2socks",
+        "sstap",
+        "hev-socks5",
         "shadowsocks",
         "tunnel",
         "loopback",
@@ -260,12 +264,15 @@ fn enumerate_lan_ips_windows() -> Option<Vec<LanInterface>> {
     }
 
     let mut scored: Vec<(u8, LanInterface)> = Vec::new();
+    // Secondary fallback used ONLY when strict physical filtering finds zero NICs (e.g. Windows
+    // running inside a Parallels / VMware / Hyper-V VM whose only NIC is a hypervisor adapter).
+    let mut vm_fallback: Vec<(u8, LanInterface)> = Vec::new();
     let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
     while !cur.is_null() {
         let adapter = unsafe { &*cur };
         cur = adapter.Next;
 
-        // 1. Must be up and a physical Ethernet (6) or Wi-Fi (71) interface.
+        // 1. Must be up and an Ethernet (6) or Wi-Fi (71) interface.
         //    This excludes Wintun/WireGuard/Clash/Tailscale (IF_TYPE_PROP_VIRTUAL=53),
         //    IP tunnels (131), PPP (23), loopback (24), and software virtual adapters.
         if adapter.OperStatus != IfOperStatusUp {
@@ -275,22 +282,19 @@ fn enumerate_lan_ips_windows() -> Option<Vec<LanInterface>> {
             continue;
         }
 
-        // 2. Check hardware MAC address (reject missing/zeroed/hypervisor OUIs).
         let mac_len = (adapter.PhysicalAddressLength as usize).min(adapter.PhysicalAddress.len());
         let mac = &adapter.PhysicalAddress[..mac_len];
-        if is_virtual_mac(mac) {
-            continue;
-        }
-
-        // 3. Check both friendly alias and hardware driver description.
         let friendly = unsafe { pwstr_to_string(adapter.FriendlyName) };
         let desc = unsafe { pwstr_to_string(adapter.Description) };
-        if is_virtual_name(&friendly) || is_virtual_name(&desc) {
-            continue;
-        }
+        let is_virt = is_virtual_mac(mac) || is_virtual_name(&friendly) || is_virtual_name(&desc);
 
         let has_gateway = !adapter.FirstGatewayAddress.is_null();
         let is_wifi = adapter.IfType == IF_TYPE_IEEE80211;
+        // A VM's primary bridged/NAT NIC always has a gateway and is NOT a proxy/VPN/WSL host-only switch.
+        let allow_vm_fallback = is_virt
+            && has_gateway
+            && !is_vpn_or_proxy_name(&friendly)
+            && !is_vpn_or_proxy_name(&desc);
 
         let mut ua = adapter.FirstUnicastAddress;
         while !ua.is_null() {
@@ -325,25 +329,84 @@ fn enumerate_lan_ips_windows() -> Option<Vec<LanInterface>> {
             } else {
                 friendly.clone()
             };
-            scored.push((
+            let entry = (
                 priority,
                 LanInterface {
                     name: display_name,
                     ip: v4.to_string(),
                     kind: "lan",
                 },
-            ));
+            );
+            if !is_virt {
+                scored.push(entry);
+            } else if allow_vm_fallback {
+                vm_fallback.push(entry);
+            }
         }
     }
 
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
+    let mut chosen = if scored.is_empty() {
+        vm_fallback
+    } else {
+        scored
+    };
+    chosen.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.name.cmp(&b.1.name)));
     let mut out = Vec::new();
-    for (_, item) in scored {
+    for (_, item) in chosen {
         if !out.iter().any(|x: &LanInterface| x.ip == item.ip) {
             out.push(item);
         }
     }
     Some(out)
+}
+
+#[cfg(target_os = "windows")]
+fn is_vpn_or_proxy_name(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    const BLOCKED: &[&str] = &[
+        "tailscale",
+        "zerotier",
+        "wireguard",
+        "wintun",
+        "openvpn",
+        "tap-windows",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "singbox",
+        "v2ray",
+        "xray",
+        "nekobox",
+        "nekoray",
+        "tun2socks",
+        "sstap",
+        "hev-socks5",
+        "shadowsocks",
+        "tunnel",
+        "loopback",
+        "npcap",
+        "hamachi",
+        "radmin",
+        "sangfor",
+        "easyconnect",
+        "anyconnect",
+        "fortinet",
+        "globalprotect",
+        "pulse secure",
+        "bluetooth",
+        "wi-fi direct",
+        "wsl",
+        "docker",
+        "vgate",
+        "warp",
+        "mullvad",
+        "protonvpn",
+        "nordlynx",
+        "flclash",
+        "hiddify",
+        "vpn",
+    ];
+    BLOCKED.iter().any(|s| lower.contains(s))
 }
 
 fn enumerate_lan_ips_generic() -> Vec<LanInterface> {
@@ -590,6 +653,9 @@ mod tests {
             "docker0",
             "br-9c12ab34ef01",
             "Npcap Loopback Adapter",
+            "NekoRay TUN",
+            "tun2socks",
+            "SSTap 1",
         ] {
             assert!(is_virtual_name(bad), "should filter virtual adapter: {bad}");
         }

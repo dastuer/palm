@@ -877,7 +877,7 @@ async fn loopback_admin_console_enforces_token_host_and_origin() {
     assert!(handoff.contains("SameSite=Strict"));
     assert!(handoff.contains("location: /\r\n"), "got: {handoff}");
 
-    // 4b. Popover handoff preserves `?popover=1` while still stripping the secret token from Location.
+    // 4b. Popover handoff preserves `?popover=1` (and whitelisted `theme`) while stripping secret token.
     let pop_handoff = send_raw(format!(
         "GET /?token={secret}&popover=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     ))
@@ -886,6 +886,26 @@ async fn loopback_admin_console_enforces_token_host_and_origin() {
     assert!(pop_handoff.contains("palm_admin="));
     assert!(pop_handoff.contains("location: /?popover=1\r\n"), "got: {pop_handoff}");
     assert!(!pop_handoff.contains(&format!("token={secret}")));
+
+    let pop_dark = send_raw(format!(
+        "GET /?token={secret}&popover=1&theme=dark HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(pop_dark.starts_with("HTTP/1.1 303"), "got: {pop_dark}");
+    assert!(
+        pop_dark.contains("location: /?popover=1&theme=dark\r\n"),
+        "got: {pop_dark}"
+    );
+    assert!(!pop_dark.contains(&format!("token={secret}")));
+
+    let pop_bad_theme = send_raw(format!(
+        "GET /?token={secret}&popover=1&theme=evil HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(
+        pop_bad_theme.contains("location: /?popover=1\r\n"),
+        "got: {pop_bad_theme}"
+    );
 
     // 5. Cookie authenticates GET / (console HTML) and GET /admin/qr.svg?mode=web.
     let console = send_raw(format!(

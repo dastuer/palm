@@ -32,7 +32,7 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
     --radius: 16px;
   }
   @media (prefers-color-scheme: light) {
-    :root {
+    :root:not([data-theme="dark"]) {
       --canvas: #EEF0F4;
       --surface: #FFFFFF;
       --elev: #E6EAF0;
@@ -49,6 +49,30 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
       --danger: #DC2626;
       --danger-soft: rgba(220,38,38,.12);
     }
+  }
+  :root[data-theme="light"] {
+    color-scheme: light;
+    --canvas: #F3F5F9;
+    --surface: #FFFFFF;
+    --elev: #E9EDF4;
+    --hairline: rgba(15,23,42,.10);
+    --text: #111827;
+    --text2: #5B6475;
+    --muted: #94A3B8;
+    --accent: #2563EB;
+    --accent-soft: rgba(37,99,235,.12);
+    --success: #16A34A;
+    --success-soft: rgba(22,163,74,.13);
+    --warn: #D97706;
+    --warn-soft: rgba(217,119,6,.13);
+    --danger: #DC2626;
+    --danger-soft: rgba(220,38,38,.12);
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --canvas: #111318;
+    --surface: #181B22;
+    --elev: #20242E;
   }
   * { box-sizing: border-box; }
   body {
@@ -204,7 +228,7 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
 
   /* Compact Windows native tray popover mode (?popover=1) */
   body.popover {
-    font-size: 13px; line-height: 1.42; overflow-x: hidden; user-select: none;
+    min-height: 0; font-size: 13px; line-height: 1.42; overflow-x: hidden; user-select: none;
   }
   body.popover input, body.popover select, body.popover .url-chip, body.popover .notes {
     user-select: text;
@@ -216,7 +240,7 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
   }
   body.popover::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,.45); }
   body.popover .wrap {
-    max-width: none; padding: 0 12px 14px;
+    max-width: none; padding: 0 12px 12px;
   }
   body.popover header.top {
     position: sticky; top: 0; z-index: 20;
@@ -244,12 +268,14 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
   body.popover .col { gap: 10px; }
   body.popover .card { padding: 12px; border-radius: 13px; }
   body.popover .card h2 { margin: 0 0 9px; font-size: 13px; }
+  body.popover .card.qr-collapsed h2 { margin-bottom: 0; }
   body.popover .banner { padding: 10px 12px; margin-bottom: 10px; border-radius: 12px; gap: 8px; }
   body.popover .pair-code { font-size: 20px; letter-spacing: 2px; }
   body.popover .qr-wrap { gap: 8px; margin-top: 8px; }
-  body.popover .qr-box { width: 158px; height: 158px; padding: 8px; border-radius: 12px; }
+  body.popover .qr-box { width: 156px; height: 156px; padding: 8px; border-radius: 12px; }
   body.popover .url-chip { font-size: 10.5px; padding: 6px 8px; }
   body.popover .dropzone { padding: 10px; margin-bottom: 8px; }
+  body.popover #btn-browser-files { display: none; }
   body.popover .item { padding: 8px 10px; border-radius: 10px; gap: 8px; }
   body.popover .item-title { font-size: 12.5px; }
   body.popover .item-sub { font-size: 11px; }
@@ -319,23 +345,28 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="qr-card">
         <h2>
           <span>连接新手机</span>
-          <div class="seg" role="tablist">
-            <button type="button" id="qr-mode-app" class="active">App 扫码</button>
-            <button type="button" id="qr-mode-web">网页应急 (PWA)</button>
+          <div class="row-nowrap">
+            <div class="seg" id="qr-mode-seg" role="tablist">
+              <button type="button" id="qr-mode-app" class="active">App 扫码</button>
+              <button type="button" id="qr-mode-web">网页应急 (PWA)</button>
+            </div>
+            <button class="btn sm hidden" id="btn-toggle-qr" type="button">收起</button>
           </div>
         </h2>
-        <div class="muted" id="qr-desc">在同局域网打开 Palm App 自动发现本机，或扫码直接配对。</div>
-        <div class="qr-wrap">
-          <div class="qr-box" id="qr-box"><span class="muted">加载二维码…</span></div>
-          <div class="row" style="width:100%">
-            <select id="ip-select" aria-label="选择局域网网卡" style="flex:1"></select>
-            <button class="btn sm" id="btn-copy-uri" type="button">复制链接</button>
-            <button class="btn sm" id="btn-rotate-qr" type="button">刷新</button>
+        <div id="qr-body">
+          <div class="muted" id="qr-desc">在同局域网打开 Palm App 自动发现本机，或扫码直接配对。</div>
+          <div class="qr-wrap">
+            <div class="qr-box" id="qr-box"><span class="muted">加载二维码…</span></div>
+            <div class="row" style="width:100%">
+              <select id="ip-select" aria-label="选择局域网网卡" style="flex:1"></select>
+              <button class="btn sm" id="btn-copy-uri" type="button">复制链接</button>
+              <button class="btn sm" id="btn-rotate-qr" type="button">刷新</button>
+            </div>
+            <div class="url-chip mono" id="qr-url-text"></div>
           </div>
-          <div class="url-chip mono" id="qr-url-text"></div>
         </div>
       </div>
 
@@ -444,7 +475,7 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
         </div>
       </div>
 
-      <div class="card">
+      <div class="card" id="update-card">
         <h2>软件更新</h2>
         <div class="field">
           <label for="cfg-channel">更新渠道</label>
@@ -502,7 +533,12 @@ const GESTURE_GROUPS = [
 ];
 
 const $ = (id) => document.getElementById(id);
-const IS_POPOVER = new URLSearchParams(location.search).get('popover') === '1';
+const URL_PARAMS = new URLSearchParams(location.search);
+const IS_POPOVER = URL_PARAMS.get('popover') === '1';
+const INIT_THEME = URL_PARAMS.get('theme');
+if (INIT_THEME === 'dark' || INIT_THEME === 'light') {
+  document.documentElement.dataset.theme = INIT_THEME;
+}
 function postHost(msg) {
   try {
     if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
@@ -512,13 +548,73 @@ function postHost(msg) {
   } catch {}
   return false;
 }
+let lastPostedHeight = 0;
+let resizeRaf = 0;
+function reportPopoverHeight(force = false) {
+  if (!IS_POPOVER) return;
+  cancelAnimationFrame(resizeRaf);
+  resizeRaf = requestAnimationFrame(() => {
+    const wrap = document.querySelector('.wrap');
+    if (!wrap) return;
+    const h = Math.ceil(wrap.getBoundingClientRect().height);
+    if (h >= 120 && (force || Math.abs(h - lastPostedHeight) >= 2)) {
+      lastPostedHeight = h;
+      postHost('resize:' + h);
+    }
+  });
+}
+function switchTab(tab) {
+  document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
+  $('panel-main').classList.toggle('hidden', tab !== 'main');
+  $('panel-settings').classList.toggle('hidden', tab !== 'settings');
+  reportPopoverHeight(true);
+}
+let qrExpanded = true;
+let qrUserToggled = false;
+function applyQrCollapse() {
+  if (!IS_POPOVER) return;
+  $('qr-body').classList.toggle('hidden', !qrExpanded);
+  $('qr-mode-seg').classList.toggle('hidden', !qrExpanded);
+  $('qr-card').classList.toggle('qr-collapsed', !qrExpanded);
+  $('btn-toggle-qr').textContent = qrExpanded ? '收起' : '展开扫码';
+  reportPopoverHeight();
+}
 if (IS_POPOVER) {
   document.body.classList.add('popover');
   $('btn-popout').classList.remove('hidden');
+  $('btn-toggle-qr').classList.remove('hidden');
   $('btn-quit').textContent = '退出';
+  $('btn-pick-files').textContent = '选择文件发送…';
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') postHost('close');
   });
+  if (typeof ResizeObserver === 'function') {
+    const ro = new ResizeObserver(() => reportPopoverHeight());
+    ro.observe(document.querySelector('.wrap'));
+  }
+  if (window.chrome && window.chrome.webview && typeof window.chrome.webview.addEventListener === 'function') {
+    window.chrome.webview.addEventListener('message', (ev) => {
+      const msg = String(ev.data || '');
+      if (msg === 'theme:dark') {
+        document.documentElement.dataset.theme = 'dark';
+      } else if (msg === 'theme:light') {
+        document.documentElement.dataset.theme = 'light';
+      } else if (msg === 'focus_pair') {
+        switchTab('main');
+        window.scrollTo(0, 0);
+        reportPopoverHeight(true);
+      } else if (msg === 'open_update') {
+        switchTab('settings');
+        setTimeout(() => {
+          const card = $('update-card');
+          if (card) card.scrollIntoView({ behavior: 'smooth', block: 'end' });
+          $('btn-check-update').click();
+        }, 60);
+      } else if (msg === 'shown') {
+        reportPopoverHeight(true);
+      }
+    });
+  }
 }
 let snap = null;
 let selectedIp = '';
@@ -722,6 +818,10 @@ function render(s) {
 
   // Paired devices
   const devs = s.devices || [];
+  if (IS_POPOVER && !qrUserToggled) {
+    qrExpanded = devs.length === 0;
+    applyQrCollapse();
+  }
   $('dev-count').textContent = String(devs.length);
   $('devices-list').innerHTML = devs.length ? devs.map((d) => {
     const armed = armedRevokeId === d.device_id;
@@ -772,6 +872,7 @@ function render(s) {
   $('cfg-autostart').checked = !!s.autostart;
   $('cfg-share').checked = !!s.share_installed;
   $('sys-integration-card').classList.toggle('hidden', s.os === 'macos');
+  reportPopoverHeight();
 }
 
 async function patchConfig(patch, msg = '已保存设置') {
@@ -810,12 +911,13 @@ async function uploadLocalFiles(fileList) {
 
 // Tabs
 document.querySelectorAll('.tab').forEach((btn) => {
-  btn.addEventListener('click', () => {
-    document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('active', b === btn));
-    const tab = btn.dataset.tab;
-    $('panel-main').classList.toggle('hidden', tab !== 'main');
-    $('panel-settings').classList.toggle('hidden', tab !== 'settings');
-  });
+  btn.addEventListener('click', () => switchTab(btn.dataset.tab));
+});
+$('btn-toggle-qr').addEventListener('click', () => {
+  qrUserToggled = true;
+  qrExpanded = !qrExpanded;
+  applyQrCollapse();
+  if (qrExpanded) refreshQrSvg(false);
 });
 
 // Top actions
