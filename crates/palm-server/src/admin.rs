@@ -285,7 +285,23 @@ async fn update_config(State(hub): State<Arc<Hub>>, Json(patch): Json<ConfigPatc
     Json(serde_json::json!({ "ok": true, "restart_needed": restart_needed })).into_response()
 }
 
+struct DialogGuard(Arc<Hub>);
+
+impl DialogGuard {
+    fn enter(hub: &Arc<Hub>) -> Self {
+        hub.dialog_active.fetch_add(1, Ordering::Relaxed);
+        Self(hub.clone())
+    }
+}
+
+impl Drop for DialogGuard {
+    fn drop(&mut self) {
+        self.0.dialog_active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 async fn pick_download_dir(State(hub): State<Arc<Hub>>) -> Response {
+    let _guard = DialogGuard::enter(&hub);
     match tokio::task::spawn_blocking(desktop::pick_folder_native).await {
         Ok(Ok(Some(dir))) => {
             let dir_str = dir.display().to_string();
@@ -458,6 +474,7 @@ async fn send_files(State(hub): State<Arc<Hub>>, Json(body): Json<SendFilesReq>)
 }
 
 async fn pick_and_send_files(State(hub): State<Arc<Hub>>) -> Response {
+    let _guard = DialogGuard::enter(&hub);
     match tokio::task::spawn_blocking(desktop::pick_files_native).await {
         Ok(Ok(paths)) => {
             let mut offers = Vec::new();
@@ -767,6 +784,12 @@ fn extract_query_token(query: &str) -> Option<&str> {
     None
 }
 
+fn has_popover_query(query: &str) -> bool {
+    query
+        .split('&')
+        .any(|pair| pair == "popover=1" || pair == "popover=true")
+}
+
 fn has_valid_cookie(headers: &HeaderMap, expected: &str) -> bool {
     for val in headers.get_all(header::COOKIE) {
         let Ok(raw) = val.to_str() else { continue };
@@ -812,15 +835,21 @@ async fn loopback_auth_middleware(
         }
     }
 
-    // 3. Initial browser handoff: `GET /?token=<secret>` exchanges token for an HttpOnly cookie
-    //    and redirects to `/` so the secret never lingers in the browser URL bar.
+    // 3. Initial browser / WebView2 handoff: `GET /?token=<secret>` exchanges token for an HttpOnly
+    //    cookie and redirects to `/` (or `/?popover=1` for tray popover mode) so the secret never
+    //    lingers in the URL bar or history.
     if req.uri().path() == "/" {
         if let Some(q) = req.uri().query() {
             if let Some(tok) = extract_query_token(q) {
                 if ct_eq(tok.as_bytes(), auth.token.as_bytes()) {
+                    let target = if has_popover_query(q) {
+                        "/?popover=1"
+                    } else {
+                        "/"
+                    };
                     let mut resp = StatusCode::SEE_OTHER.into_response();
                     resp.headers_mut()
-                        .insert(header::LOCATION, HeaderValue::from_static("/"));
+                        .insert(header::LOCATION, HeaderValue::from_static(target));
                     if let Ok(cookie) = HeaderValue::from_str(&format!(
                         "palm_admin={}; HttpOnly; SameSite=Strict; Path=/",
                         auth.token

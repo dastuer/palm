@@ -1,7 +1,7 @@
 //! Central runtime state (`Hub`) coordinating WS sessions, input backend, mDNS, and admin SSE.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -127,6 +127,8 @@ pub struct Hub {
     pub trusted: AtomicBool,
     pub paused: AtomicBool,
     pub update_busy: AtomicBool,
+    /// Number of active native modal dialogs (e.g. file/folder pickers) suppressing tray popover auto-hide.
+    pub dialog_active: AtomicUsize,
     pub conn_seq: AtomicU64,
     /// Authenticated local loopback console URL (`http://127.0.0.1:<port>/?token=...`) when active.
     pub admin_url: RwLock<Option<String>>,
@@ -182,6 +184,7 @@ impl Hub {
             trusted: AtomicBool::new(trusted),
             paused: AtomicBool::new(false),
             update_busy: AtomicBool::new(false),
+            dialog_active: AtomicUsize::new(0),
             conn_seq: AtomicU64::new(1),
             admin_url: RwLock::new(None),
             started_at: Instant::now(),

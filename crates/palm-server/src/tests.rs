@@ -875,6 +875,17 @@ async fn loopback_admin_console_enforces_token_host_and_origin() {
     assert!(handoff.contains("palm_admin="));
     assert!(handoff.contains("HttpOnly"));
     assert!(handoff.contains("SameSite=Strict"));
+    assert!(handoff.contains("location: /\r\n"), "got: {handoff}");
+
+    // 4b. Popover handoff preserves `?popover=1` while still stripping the secret token from Location.
+    let pop_handoff = send_raw(format!(
+        "GET /?token={secret}&popover=1 HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    assert!(pop_handoff.starts_with("HTTP/1.1 303"), "got: {pop_handoff}");
+    assert!(pop_handoff.contains("palm_admin="));
+    assert!(pop_handoff.contains("location: /?popover=1\r\n"), "got: {pop_handoff}");
+    assert!(!pop_handoff.contains(&format!("token={secret}")));
 
     // 5. Cookie authenticates GET / (console HTML) and GET /admin/qr.svg?mode=web.
     let console = send_raw(format!(

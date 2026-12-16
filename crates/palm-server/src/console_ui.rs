@@ -201,6 +201,61 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
     white-space: pre-wrap; font-size: 12px; color: var(--text2); background: var(--elev);
     border-radius: 10px; padding: 10px; max-height: 160px; overflow: auto; margin-top: 8px;
   }
+
+  /* Compact Windows native tray popover mode (?popover=1) */
+  body.popover {
+    font-size: 13px; line-height: 1.42; overflow-x: hidden; user-select: none;
+  }
+  body.popover input, body.popover select, body.popover .url-chip, body.popover .notes {
+    user-select: text;
+  }
+  body.popover::-webkit-scrollbar { width: 6px; }
+  body.popover::-webkit-scrollbar-track { background: transparent; }
+  body.popover::-webkit-scrollbar-thumb {
+    background: rgba(148,163,184,.28); border-radius: 999px;
+  }
+  body.popover::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,.45); }
+  body.popover .wrap {
+    max-width: none; padding: 0 12px 14px;
+  }
+  body.popover header.top {
+    position: sticky; top: 0; z-index: 20;
+    margin: 0 -12px 10px; padding: 10px 12px; border-radius: 0;
+    border: 0; border-bottom: 1px solid var(--hairline); gap: 8px; flex-wrap: nowrap;
+  }
+  body.popover .brand { gap: 9px; flex: 1; min-width: 0; }
+  body.popover .brand-icon { width: 32px; height: 32px; border-radius: 8px; }
+  body.popover .brand-icon svg { width: 20px; height: 20px; }
+  body.popover .brand-title { font-size: 14px; gap: 5px; flex-wrap: nowrap; }
+  body.popover #host-name {
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 118px; display: inline-block;
+  }
+  body.popover #os-badge { display: none; }
+  body.popover .brand-sub { font-size: 11px; gap: 5px; margin-top: 1px; }
+  body.popover .badge { padding: 2px 7px; font-size: 10.5px; }
+  body.popover #addr-badge { display: none; }
+  body.popover .top-actions { gap: 5px; flex-wrap: nowrap; flex-shrink: 0; }
+  body.popover .top-actions .btn { padding: 5px 8px; font-size: 11.5px; border-radius: 8px; }
+  body.popover .tabs {
+    display: flex; width: 100%; margin-bottom: 10px; padding: 3px; border-radius: 10px;
+  }
+  body.popover .tab { flex: 1; padding: 5px 10px; font-size: 12.5px; border-radius: 7px; }
+  body.popover .grid { grid-template-columns: 1fr; gap: 10px; }
+  body.popover .col { gap: 10px; }
+  body.popover .card { padding: 12px; border-radius: 13px; }
+  body.popover .card h2 { margin: 0 0 9px; font-size: 13px; }
+  body.popover .banner { padding: 10px 12px; margin-bottom: 10px; border-radius: 12px; gap: 8px; }
+  body.popover .pair-code { font-size: 20px; letter-spacing: 2px; }
+  body.popover .qr-wrap { gap: 8px; margin-top: 8px; }
+  body.popover .qr-box { width: 158px; height: 158px; padding: 8px; border-radius: 12px; }
+  body.popover .url-chip { font-size: 10.5px; padding: 6px 8px; }
+  body.popover .dropzone { padding: 10px; margin-bottom: 8px; }
+  body.popover .item { padding: 8px 10px; border-radius: 10px; gap: 8px; }
+  body.popover .item-title { font-size: 12.5px; }
+  body.popover .item-sub { font-size: 11px; }
+  body.popover .g3-grid { grid-template-columns: 1fr; gap: 8px; }
+  body.popover .field { margin-bottom: 9px; }
+  body.popover .toast { bottom: 12px; padding: 7px 13px; font-size: 12px; max-width: calc(100% - 24px); }
 </style>
 </head>
 <body>
@@ -229,6 +284,7 @@ pub const CONSOLE_HTML: &str = r##"<!doctype html>
     </div>
     <div class="top-actions">
       <button class="btn" id="btn-pause" type="button">暂停接收</button>
+      <button class="btn hidden" id="btn-popout" type="button" title="在浏览器打开完整面板">↗</button>
       <button class="btn danger" id="btn-quit" type="button">退出服务</button>
     </div>
   </header>
@@ -446,12 +502,34 @@ const GESTURE_GROUPS = [
 ];
 
 const $ = (id) => document.getElementById(id);
+const IS_POPOVER = new URLSearchParams(location.search).get('popover') === '1';
+function postHost(msg) {
+  try {
+    if (window.chrome && window.chrome.webview && typeof window.chrome.webview.postMessage === 'function') {
+      window.chrome.webview.postMessage(msg);
+      return true;
+    }
+  } catch {}
+  return false;
+}
+if (IS_POPOVER) {
+  document.body.classList.add('popover');
+  $('btn-popout').classList.remove('hidden');
+  $('btn-quit').textContent = '退出';
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') postHost('close');
+  });
+}
 let snap = null;
 let selectedIp = '';
 let qrMode = 'app';
 let lastQrKey = '';
 let armedRevokeId = null;
 let armedTimer = null;
+let armedQuit = false;
+let armedQuitTimer = null;
+let armedUpdate = false;
+let armedUpdateTimer = null;
 let latestUpdateInfo = null;
 let toastTimer = null;
 
@@ -745,8 +823,30 @@ $('btn-pause').addEventListener('click', async () => {
   if (!snap) return;
   await api('/admin/pause', { method: 'POST', body: JSON.stringify({ paused: !snap.paused }) });
 });
+$('btn-popout').addEventListener('click', () => {
+  if (!postHost('open_browser')) {
+    window.open('/', '_blank');
+  }
+});
 $('btn-quit').addEventListener('click', async () => {
-  if (!confirm('确定退出 Palm 服务端？手机触控连接将断开。')) return;
+  if (IS_POPOVER) {
+    if (!armedQuit) {
+      armedQuit = true;
+      $('btn-quit').textContent = '确认退出';
+      $('btn-quit').classList.add('solid');
+      clearTimeout(armedQuitTimer);
+      armedQuitTimer = setTimeout(() => {
+        armedQuit = false;
+        $('btn-quit').textContent = '退出';
+        $('btn-quit').classList.remove('solid');
+      }, 3000);
+      return;
+    }
+    armedQuit = false;
+    clearTimeout(armedQuitTimer);
+  } else if (!confirm('确定退出 Palm 服务端？手机触控连接将断开。')) {
+    return;
+  }
   try { await api('/admin/shutdown', { method: 'POST' }); showToast('Palm 正在退出…'); } catch {}
 });
 $('btn-disconnect').addEventListener('click', () => api('/admin/disconnect', { method: 'POST' }).catch((e) => showToast(e.message)));
@@ -828,11 +928,26 @@ $('btn-pick-files').addEventListener('click', async () => {
     if (res && res.count > 0) showToast(`已推送 ${res.count} 个文件到手机`);
   } catch (e) { showToast(e.message); }
 });
-$('btn-browser-files').addEventListener('click', () => $('browser-file-input').click());
+let browserFileDialogOpen = false;
+function endBrowserFileDialog() {
+  if (!browserFileDialogOpen) return;
+  browserFileDialogOpen = false;
+  if (IS_POPOVER) postHost('dialog_end');
+}
+$('btn-browser-files').addEventListener('click', () => {
+  if (IS_POPOVER && !browserFileDialogOpen) {
+    browserFileDialogOpen = true;
+    postHost('dialog_start');
+    window.addEventListener('focus', () => setTimeout(endBrowserFileDialog, 250), { once: true });
+  }
+  $('browser-file-input').click();
+});
 $('browser-file-input').addEventListener('change', (e) => {
+  endBrowserFileDialog();
   uploadLocalFiles(e.target.files);
   e.target.value = '';
 });
+$('browser-file-input').addEventListener('cancel', endBrowserFileDialog);
 const dz = $('dropzone');
 ['dragenter', 'dragover'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.add('over'); }));
 ['dragleave', 'drop'].forEach((ev) => dz.addEventListener(ev, (e) => { e.preventDefault(); dz.classList.remove('over'); }));
@@ -903,8 +1018,23 @@ $('btn-check-update').addEventListener('click', async () => {
 });
 
 $('btn-apply-update').addEventListener('click', async () => {
-  if (!confirm('将自动下载新版本、校验并替换当前程序后重启 Palm，确认继续？')) return;
   const btn = $('btn-apply-update');
+  if (IS_POPOVER) {
+    if (!armedUpdate) {
+      armedUpdate = true;
+      btn.textContent = '再次点击确认更新重启';
+      clearTimeout(armedUpdateTimer);
+      armedUpdateTimer = setTimeout(() => {
+        armedUpdate = false;
+        btn.textContent = '一键下载并更新重启';
+      }, 3500);
+      return;
+    }
+    armedUpdate = false;
+    clearTimeout(armedUpdateTimer);
+  } else if (!confirm('将自动下载新版本、校验并替换当前程序后重启 Palm，确认继续？')) {
+    return;
+  }
   btn.disabled = true;
   btn.textContent = '正在下载并校验…';
   try {

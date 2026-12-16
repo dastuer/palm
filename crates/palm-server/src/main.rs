@@ -1,8 +1,10 @@
 //! Palm v2 Server daemon entry point.
 //!
-//! Runs standalone on Windows / Linux (with native Windows system tray, authenticated `127.0.0.1`
-//! Local Admin Console, desktop notifications, and interactive terminal helper) or supervised by
-//! the native macOS SwiftUI MenuBar app via mode-0600 Unix Domain Socket.
+//! Runs standalone on Windows / Linux (with native Windows system tray + WebView2 tray popover,
+//! authenticated `127.0.0.1` Local Admin Console, desktop notifications, and optional terminal
+//! helper) or supervised by the native macOS SwiftUI MenuBar app via mode-0600 Unix Domain Socket.
+
+#![cfg_attr(all(target_os = "windows", not(test)), windows_subsystem = "windows")]
 
 mod admin;
 mod config;
@@ -18,6 +20,8 @@ mod tray_win;
 mod udp;
 mod update;
 mod web_assets;
+#[cfg(target_os = "windows")]
+mod webview2_win;
 mod ws;
 #[cfg(test)]
 mod tests;
@@ -45,6 +49,7 @@ struct Args {
     port: Option<u16>,
     no_mdns: bool,
     headless: bool,
+    terminal: bool,
     open_console: bool,
     no_tray: bool,
     check_update: bool,
@@ -64,6 +69,7 @@ fn parse_args() -> Args {
         port: None,
         no_mdns: false,
         headless: false,
+        terminal: false,
         open_console: false,
         no_tray: false,
         check_update: false,
@@ -94,6 +100,7 @@ fn parse_args() -> Args {
             "-p" | "--port" => args.port = it.next().and_then(|v| v.parse().ok()),
             "--no-mdns" => args.no_mdns = true,
             "--headless" => args.headless = true,
+            "--terminal" => args.terminal = true,
             "--open-console" => args.open_console = true,
             "--no-tray" => args.no_tray = true,
             "--check-update" => args.check_update = true,
@@ -133,8 +140,9 @@ fn parse_args() -> Args {
                      -p, --port N           LAN HTTP/WS port (default: config or 8787)\n  \
                      --no-mdns              Disable _palm._tcp mDNS broadcast\n  \
                      --headless             Suppress terminal QR banner & stdin prompt\n  \
-                     --open-console         Open the local 127.0.0.1 admin console in browser on startup\n  \
-                     --no-tray              Disable Windows system tray icon\n  \
+                     --terminal             Enable interactive terminal QR & CLI commands on Windows\n  \
+                     --open-console         Open tray popover (Windows) or browser console on startup\n  \
+                     --no-tray              Disable Windows system tray icon & popover\n  \
                      --send FILE [FILE...]  Push file(s) to connected phone via running Palm daemon\n  \
                      --install-share        Register file manager right-click / share entry\n  \
                      --uninstall-share      Remove file manager right-click / share entry\n  \
@@ -163,8 +171,25 @@ fn parse_args() -> Args {
     args
 }
 
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_needed() {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_OUTPUT_HANDLE,
+    };
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        if h.is_null() || h == INVALID_HANDLE_VALUE {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_needed();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -291,7 +316,20 @@ async fn main() -> anyhow::Result<()> {
     let hub = Hub::new(cfg.clone(), cfg_path.clone(), port, backend, mdns);
 
     // Bind public LAN TCP socket first so duplicate instances fail fast cleanly.
-    let listener = tokio::net::TcpListener::bind(("0.0.0.0", port)).await?;
+    let listener = match tokio::net::TcpListener::bind(("0.0.0.0", port)).await {
+        Ok(l) => l,
+        Err(e) => {
+            #[cfg(target_os = "windows")]
+            if e.kind() == std::io::ErrorKind::AddrInUse
+                && !args.no_tray
+                && tray_win::focus_existing_popover()
+            {
+                tracing::info!("existing Palm instance already running; raised tray popover");
+                return Ok(());
+            }
+            return Err(e.into());
+        }
+    };
 
     // Bind same-port UDP socket for zero-HoL authenticated pointer fast-path.
     match tokio::net::UdpSocket::bind(("0.0.0.0", port)).await {
@@ -341,7 +379,8 @@ async fn main() -> anyhow::Result<()> {
                 } else {
                     wrote_session_file = true;
                 }
-                if args.open_console {
+                let tray_handles_open_console = cfg!(target_os = "windows") && !args.no_tray;
+                if args.open_console && !tray_handles_open_console {
                     let _ = desktop::open_url_in_browser(&url);
                 }
             }
@@ -351,10 +390,10 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
-    // 3) Native Windows system tray & balloon notifications (active even with --headless autostart)
+    // 3) Native Windows system tray, floating WebView2 popover & balloon notifications
     #[cfg(target_os = "windows")]
     if !args.no_tray {
-        tray_win::spawn_windows_tray(hub.clone());
+        tray_win::spawn_windows_tray(hub.clone(), args.open_console);
     }
     #[cfg(not(target_os = "windows"))]
     let _ = args.no_tray;
@@ -363,7 +402,12 @@ async fn main() -> anyhow::Result<()> {
     #[cfg(target_os = "linux")]
     spawn_linux_notifier(hub.clone());
 
-    if !args.headless {
+    let show_terminal_ui = if cfg!(target_os = "windows") {
+        !args.headless && (args.terminal || args.no_tray)
+    } else {
+        !args.headless
+    };
+    if show_terminal_ui {
         let ip = primary_lan_ip();
         let token = hub.security.current_or_rotate_token();
         let uri = pair_uri(&ip, port, &token, &cfg.server.id, &cfg.server.name);
